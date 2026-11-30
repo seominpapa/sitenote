@@ -34,6 +34,12 @@ const sonioxTurn = (text, speaker, start) => ({
 });
 const endpoint = {text:'<end>', is_final:true};
 
+async function selectSoniox(page, recordingKind = '회의') {
+  await page.getByRole('button', {name:'설정',exact:true}).click();
+  await page.getByRole('combobox', {name:`${recordingKind} 녹음 전사 모델`}).selectOption('soniox');
+  await page.getByRole('button', {name:'Sitenote 홈'}).click();
+}
+
 function pcmPeak(frame) {
   let peak = 0;
   for (let i = 0; i < frame.length; i += 2) peak = Math.max(peak, Math.abs(frame.readInt16LE(i)));
@@ -87,8 +93,7 @@ function fakeSocket(onSend, delay = 0) {
 }
 
 test('answers only finalized meeting questions, then advances followup after a complete Soniox answer', async ({ page }) => {
-  let releaseSummary;
-  const slowSummary = new Promise(resolve => { releaseSummary = resolve; });
+  const summarySources = [];
   let meetingFrames = 0;
   let followupSessions = 0;
   let questionSessions = 0;
@@ -123,11 +128,12 @@ test('answers only finalized meeting questions, then advances followup after a c
         ]}]});
       }
       const source = input.source;
-      if (!followupFinalized) await slowSummary;
+      summarySources.push(source);
+      expect(followupFinalized).toBe(true);
       if (![firstTurn, lastTurn, ...questions, aiReply, secondAiReply, title, '새 현장'].every(text => source.includes(text))) return new Response(null, {status: 400});
       if (source.includes(playbackSpeech)) return new Response(null, {status: 400});
-      if (followupFinalized && (![followupAnswer, followupSecondSpeaker, followupTail].every(text => source.includes(text))
-        || source.includes(redundantGptTranscript))) return new Response(null, {status: 400});
+      if (![followupAnswer, followupSecondSpeaker, followupTail].every(text => source.includes(text))
+        || source.includes(redundantGptTranscript)) return new Response(null, {status: 400});
       return Response.json({status: 'completed', output: [{type: 'message', content: [{
         type: 'output_text', text: JSON.stringify({markdown: '# ' + summaryTitle, questions: [followupQuestion, nextFollowupQuestion]}),
       }]}]});
@@ -319,6 +325,7 @@ test('answers only finalized meeting questions, then advances followup after a c
     await page.goto('http://127.0.0.1:' + server.address().port);
     await expect(page.getByText('로컬 서버 연결됨')).toBeVisible();
     await page.getByRole('button', {name:'설정',exact:true}).click();
+    await page.getByRole('combobox', {name:'회의 녹음 전사 모델'}).selectOption('soniox');
     await page.getByRole('combobox', {name:'AI 목소리'}).selectOption('noeul');
     await page.getByRole('button', {name:'Sitenote 홈'}).click();
     await page.getByLabel('회의 제목', {exact: true}).fill(title);
@@ -391,7 +398,7 @@ test('answers only finalized meeting questions, then advances followup after a c
     await expect(page.getByTestId('transcript-turn').filter({hasText: followupAnswer})).toContainText('화자 1');
     expect(answerFrames).toBeGreaterThanOrEqual(2);
     expect(await page.evaluate(() => window.followupPauseMs)).toBeCloseTo(60, 1);
-    releaseSummary();
+    expect(summarySources).toHaveLength(0);
     await expect(page.getByTestId('transcript-turn').filter({hasText:nextFollowupQuestion})).toBeVisible();
     await expect.poll(() => page.evaluate(() => window.playedAnswers)).toBe(4);
     expect(judgedComplete).toBe(true);
@@ -400,6 +407,7 @@ test('answers only finalized meeting questions, then advances followup after a c
     await expect(page.getByTestId('transcript-turn').filter({hasText:/^예$/})).toHaveCount(0);
     await page.getByRole('button', {name: '녹음 종료'}).click();
     await expect(page.getByRole('heading', {name: summaryTitle})).toBeVisible();
+    expect(summarySources).toHaveLength(1);
     await expect(page.getByTestId('transcript-turn').filter({hasText: followupAnswer})).toContainText('화자 1');
     await expect(page.getByTestId('transcript-turn').filter({hasText: followupTail})).toContainText('화자 2');
     await expect(page.getByRole('heading', {name: 'AI 보충 질문을 시작할까요?'})).toHaveCount(0);
@@ -417,7 +425,6 @@ test('answers only finalized meeting questions, then advances followup after a c
     await page.reload();
     await expect(page.getByTestId('record-item')).toHaveCount(0);
   } finally {
-    releaseSummary();
     await page.close();
     await new Promise(done => server.close(done));
   }
@@ -437,6 +444,7 @@ for (const {width,height,mode,longTitle} of [{width:1280,height:720,mode:'회의
     try {
       await page.setViewportSize({width,height});
       await page.goto('http://127.0.0.1:' + server.address().port);
+      await selectSoniox(page,mode === '회의' ? '회의' : '개인');
       const title = longTitle ? '회의 제목과 안건을 길게 입력하는 경우 '.repeat(5).trim() : '스크롤 테스트';
       await page.getByLabel(`${mode} 제목`, {exact:true}).fill(title);
       await page.getByRole('button', {name:`${mode} 시작`}).click();
@@ -476,18 +484,22 @@ for (const {width,height,mode,longTitle} of [{width:1280,height:720,mode:'회의
   });
 }
 
-test('spoken 아니오 dismisses the invitation without opening an AI session or recording the choice', async ({page}) => {
+test('spoken 아니오 dismisses the invitation and summarizes only the meeting', async ({page}) => {
   let connections = 0;
   let emitChoice;
   let aiSessions = 0;
   const original = '회의 원문 그대로 보존';
+  const summarySources = [];
   const server = createApp({
     webRoot:process.env.SITENOTE_WEB_TEST_ROOT || fileURLToPath(new URL('../../dist/web', import.meta.url)),
     accessToken:'fixture-access-token-not-a-real-key', sonioxKey:'fixture-soniox', openaiKey:'fixture-ai',
     planQuestion: ordinaryQuestionPlan,
-    transport:async () => Response.json({status:'completed',output:[{type:'message',content:[
-      {type:'output_text',text:JSON.stringify({markdown:'회의 요약',questions:[]})},
-    ]}]}),
+    async transport(_url, request) {
+      summarySources.push(JSON.parse(JSON.parse(request.body).input).source);
+      return Response.json({status:'completed',output:[{type:'message',content:[
+        {type:'output_text',text:JSON.stringify({markdown:'# 거절 후 회의 요약',questions:[]})},
+      ]}]});
+    },
     upstream(url) {
       if (new URL(url).hostname !== 'stt-rt.soniox.com') aiSessions++;
       const meeting = ++connections === 1;
@@ -508,17 +520,23 @@ test('spoken 아니오 dismisses the invitation without opening an AI session or
       window.speechSynthesis.speak = utterance => queueMicrotask(() => utterance.dispatchEvent(new Event('end')));
     });
     await page.goto('http://127.0.0.1:' + server.address().port);
+    await selectSoniox(page);
     await page.getByLabel('회의 제목',{exact:true}).fill('거절 테스트');
     await page.getByRole('button',{name:'회의 시작'}).click();
     await expect(page.getByTestId('transcript-turn')).toContainText(original);
     await page.getByRole('button',{name:'녹음 종료'}).click();
     await expect(page.getByTestId('voice-consent-status')).toHaveAttribute('data-state','listening');
     await expect.poll(() => Boolean(emitChoice)).toBe(true);
+    expect(summarySources).toHaveLength(0);
     emitChoice();
     await expect(page.getByTestId('voice-consent-status')).toHaveCount(0);
     await expect(page.getByTestId('transcript-turn')).toHaveCount(1);
     await expect(page.getByTestId('transcript-turn')).toContainText(original);
     await expect(page.getByRole('button',{name:'보충 질문하기'})).toBeVisible();
+    await expect(page.getByRole('heading',{name:'거절 후 회의 요약',exact:true})).toBeVisible();
+    expect(summarySources).toHaveLength(1);
+    expect(summarySources[0]).toContain(original);
+    expect(summarySources[0]).not.toContain('아니오');
     expect(aiSessions).toBe(0);
     expect(connections).toBe(2);
   } finally {

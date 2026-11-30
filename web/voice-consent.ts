@@ -1,9 +1,10 @@
 import { createWebAudio } from './audio.ts';
+import type { TranscriptionModel } from '../server/transcription-models.mjs';
 
 export type ConsentState = 'speaking' | 'connecting' | 'listening' | 'unavailable' | 'timeout' | 'accepted';
 export type ConsentAudio = ReturnType<typeof prepareVoiceConsent>;
 
-export function prepareVoiceConsent() {
+export function prepareVoiceConsent(transcriptionModel: TranscriptionModel) {
   const audio = createWebAudio({recoverTail:true});
   const unlocked = new Promise<boolean>(resolve => {
     const timer = setTimeout(() => resolve(false), 3_000);
@@ -13,7 +14,7 @@ export function prepareVoiceConsent() {
   let ownsAudio = true;
 
   return {
-    audio, unlocked,
+    audio, unlocked, transcriptionModel,
     take() {
       if (!ownsAudio) return;
       ownsAudio = false;
@@ -34,7 +35,7 @@ type Options = {
 };
 
 export function listenForVoiceConsent(prepared: ConsentAudio, options: Options) {
-  const { audio, unlocked } = prepared;
+  const { audio, unlocked, transcriptionModel } = prepared;
   let socket: WebSocket | undefined;
   let stopped = false;
   let captureRequested = false;
@@ -83,7 +84,7 @@ export function listenForVoiceConsent(prepared: ConsentAudio, options: Options) 
     // The server may finalize an utterance that has no endpoint yet as the window closes.
     timeout = setTimeout(() => {
       if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({type:'finish'}));
-      timeout = setTimeout(() => fail('timeout'), 2_200);
+      timeout = setTimeout(() => fail('timeout'), transcriptionModel === 'gpt-live-transcribe' ? 5_200 : 2_200);
     }, 15_000);
     options.onState('listening');
   }
@@ -113,7 +114,7 @@ export function listenForVoiceConsent(prepared: ConsentAudio, options: Options) 
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const connection = new WebSocket(url);
     socket = connection;
-    connection.onopen = () => connection.send(JSON.stringify({type: 'start', mode: 'consent', timeMs: 0}));
+    connection.onopen = () => connection.send(JSON.stringify({type: 'start', mode: 'consent', timeMs: 0, transcriptionModel}));
     connection.onmessage = onMessage;
     connection.onerror = connection.onclose = () => fail('unavailable');
   }).catch(() => fail('unavailable'));

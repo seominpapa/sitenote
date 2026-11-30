@@ -35,7 +35,8 @@ export type RecordData = {
 export const summarySpeakerNumber = /^\d{1,12}$/;
 
 export const safeId = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
-export const isTranscribedTurn = (turn: Turn) => turn.id.startsWith('soniox-') && turn.role !== 'ai' && !turn.entry;
+export const isTranscribedTurn = (turn: Turn) =>
+  (turn.id.startsWith('soniox-') || turn.id.startsWith('gpt-stt-')) && turn.role !== 'ai' && !turn.entry;
 export const transcriptText = (turn: Turn) => turn.correctedText ?? turn.text;
 export const sections = ['personal', 'meeting', 'meeting-ai', 'followup'] as const;
 export const roles = ['user', 'ai', 'speaker'] as const;

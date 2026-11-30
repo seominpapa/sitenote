@@ -128,6 +128,9 @@ test('opted-in meetings replay the exact saved microphone samples at a later utt
       };
     });
     await page.goto(`http://127.0.0.1:${server.address().port}`);
+    await page.getByRole('button',{name:'설정',exact:true}).click();
+    await page.getByRole('combobox',{name:'회의 녹음 전사 모델'}).selectOption('soniox');
+    await page.getByRole('button',{name:'Sitenote 홈'}).click();
     const opt = page.getByRole('checkbox',{name:/원본 음성 보관/});
     await expect(opt).not.toBeChecked();
     await opt.check();

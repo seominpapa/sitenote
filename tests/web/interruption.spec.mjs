@@ -130,6 +130,9 @@ for (const { kind, label, completeOnServer } of [
       });
       await page.goto('http://127.0.0.1:' + server.address().port);
       await expect(page.getByText('로컬 서버 연결됨')).toBeVisible();
+      await page.getByRole('button',{name:'설정',exact:true}).click();
+      await page.getByRole('combobox',{name:`${label === '회의' ? '회의' : '개인'} 녹음 전사 모델`}).selectOption('soniox');
+      await page.getByRole('button',{name:'Sitenote 홈'}).click();
       await page.getByLabel(`${label} 제목`, {exact:true}).fill('음성 끼어들기 테스트');
       await page.getByRole('button', {name:`${label} 시작`, exact:true}).click();
       await page.getByRole('button', {name:'AI에게 질문', exact:true}).click();

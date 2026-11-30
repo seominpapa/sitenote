@@ -7,6 +7,8 @@ import { allowMeetingRecap, recapChunkCount, recapChunkLength, recapMeeting } fr
 import { clarifyPlan, planMeeting, planVoiceQuestion } from './question-plan.mjs';
 import { DEFAULT_AI_VOICE, isAiVoice } from './voices.mjs';
 import { quotedReferences } from './voice-quotes.mjs';
+import { isTranscriptionModel } from './transcription-models.mjs';
+import { createGptTranscription, gptTranscriptionConfig, gptTranscriptionUrl } from './gpt-live-transcription.mjs';
 
 const sonioxUrl = 'wss://stt-rt.soniox.com/transcribe-websocket';
 const contexts = ['meeting', 'personal', 'followup', 'consent'];
@@ -124,6 +126,7 @@ function liveConfig(context, history, safetyIdentifier, startup, voice) {
 export function handleStream(client, options, browserSession = false) {
   let mode;
   let transcriptionPaused = false;
+  let transcriptionModel = 'soniox';
   let voice = DEFAULT_AI_VOICE;
   let live;
   let soniox;
@@ -207,6 +210,11 @@ export function handleStream(client, options, browserSession = false) {
     if (mode === 'consent') {
       clearTimeout(consentTimer);
       if (!soniox?.ready || soniox.ws.readyState !== 1 || !soniox.audioMs) return finish(false);
+      if (soniox.gpt) {
+        consentTimer = setTimeout(() => finish(false), 5_000);
+        soniox.gpt.finish();
+        return;
+      }
       // Soniox sends pending final tokens and then acknowledges the end of audio.
       soniox.ws.send('');
       consentTimer = setTimeout(() => finish(false), 2_000);
@@ -214,7 +222,10 @@ export function handleStream(client, options, browserSession = false) {
     }
     if (ordinaryRecording()) closeQuestions();
     if (hasSoniox) {
-      if (soniox?.ready && soniox.ws.readyState === 1) soniox.ws.send('');
+      if (soniox?.ready && soniox.ws.readyState === 1) {
+        if (soniox.gpt) soniox.gpt.finish();
+        else soniox.ws.send('');
+      }
       else drained.meeting = false;
     }
     if (mode === 'followup') {
@@ -230,8 +241,8 @@ export function handleStream(client, options, browserSession = false) {
     const active = () => (scope === 'live' ? live : soniox) === session;
     const failed = (text) => {
       if (!active()) return;
-      const label = scope === 'live' ? 'GPT-Live' : 'Soniox';
-      const next = scope === 'live' ? ' 음성은 Soniox로 계속 기록합니다.'
+      const label = scope === 'live' ? 'GPT-Live' : session.gpt ? 'GPT-Live Transcribe' : 'Soniox';
+      const next = scope === 'live' ? ' 음성은 계속 기록합니다.'
         : ' 연결과 설정을 확인한 뒤 다시 시작하세요.';
       error((text || label + ' 연결이 끊겼습니다.') + next, scope, scope !== 'live');
       drained[scope] = false;
@@ -249,6 +260,7 @@ export function handleStream(client, options, browserSession = false) {
       }
       maybeFinish();
     };
+    session.fail = failed;
     session.deadline = setTimeout(() => failed('음성 서비스가 준비 시간 내에 응답하지 않았습니다.'), 12_000);
     session.markReady = () => {
       if (!active() || session.ready) return;
@@ -256,9 +268,10 @@ export function handleStream(client, options, browserSession = false) {
       session.ready = true;
       emit({ type: 'ready', scope, ...(scope === 'meeting' && ordinaryRecording() ? {plansSearch:true} : {}) });
     };
-    if (scope === 'live') ws.on('unexpected-response', (_request, response) => {
+    if (scope === 'live' || url === gptTranscriptionUrl) ws.on('unexpected-response', (_request, response) => {
       response.resume();
-      failed(liveFailure(response.statusCode));
+      failed(scope === 'live' ? liveFailure(response.statusCode) :
+        'GPT-Live Transcribe에 연결하지 못했습니다. OpenAI API 키와 모델 권한을 확인하세요.');
     });
     ws.on('error', () => failed());
     ws.on('close', () => failed());
@@ -271,6 +284,84 @@ export function handleStream(client, options, browserSession = false) {
       handlers.message(session, event, failed);
     });
     return session;
+  }
+
+  function startGptTranscription(timeMs) {
+    if (!options.openaiKey) {
+      error('GPT-Live Transcribe를 사용하려면 OpenAI API 키를 입력하세요.', 'meeting', true);
+      return finish(false);
+    }
+    hasSoniox = true;
+    const session = socket(gptTranscriptionUrl,'meeting',timeMs,{
+      open(s) { send(s.ws,gptTranscriptionConfig); },
+      message(s,event,failed) {
+        if (event.type === 'error') {
+          return failed('GPT-Live Transcribe가 전사를 완료하지 못했습니다. OpenAI API 키와 모델 권한을 확인하세요.');
+        }
+        if (event.type === 'session.updated' && !s.ready) {
+          const input = event.session?.audio?.input;
+          if (event.session?.type !== 'transcription' || input?.format?.type !== 'audio/pcm' ||
+            (input.format.rate !== undefined && input.format.rate !== 24_000) ||
+            input.turn_detection != null ||
+            !/^gpt-live-transcribe(?:-|$)/u.test(input.transcription?.model ?? '')) {
+            return failed('GPT-Live Transcribe의 연결 설정을 확인하지 못했습니다.');
+          }
+          s.markReady();
+          if (ordinaryRecording()) aiState('meeting');
+          else live?.begin?.();
+          return;
+        }
+        if (!s.ready) return;
+        s.gpt.receive(event);
+      },
+    },{Authorization:'Bearer ' + options.openaiKey});
+    session.gpt = createGptTranscription(event => send(session.ws,event),{
+      onSpeech({sequence,question}) {
+        const answer = activeFollowupAnswer();
+        if (mode !== 'followup' || !answer || question !== answer.speechEpoch) return;
+        answer.gptSpeechSequence = sequence;
+        answer.answerInProgress = true;
+        if (verdict) {
+          verdict.abort();
+          verdict = undefined;
+          followupState('waiting');
+        }
+      },
+      onText({sequence,startMs,endMs,text,final,question,continues}) {
+        if (mode === 'consent') {
+          if (final) {
+            finalSpeech = (finalSpeech + text).slice(0,101);
+            if (!continues) {
+              const phrase = finalSpeech;
+              finalSpeech = '';
+              confirmConsent(phrase);
+            }
+          }
+          return;
+        }
+        emit({type:'transcription',streamId:session.id,offsetMs:session.offsetMs,
+          sequence,startMs,text,final,question:ordinaryRecording() && Boolean(question)});
+        if (finishing || !final) return;
+        if (mode === 'followup') return finishGptFollowupAnswer({sequence,text,question,continues});
+        const invitation = activeQuestion();
+        if (question && question !== invitation?.speechEpoch) return;
+        const tokens = text ? [{text,start_ms:Math.floor(startMs),end_ms:Math.floor(endMs),
+          is_final:true,questionAudio:Boolean(question)}] : [];
+        if (question && !continues) tokens.push({text:'<end>', is_final:true});
+        acceptQuestion(tokens);
+      },
+      onDrained(ok = true) {
+        if (!finishing) {
+          if (!ok) session.fail('GPT-Live Transcribe가 전사를 완료하지 못했습니다.');
+          return;
+        }
+        if (mode === 'consent') return finish(false);
+        drained.meeting = ok;
+        stopSoniox();
+        maybeFinish();
+      },
+    });
+    soniox = session;
   }
 
   function startSoniox(timeMs, meeting) {
@@ -338,11 +429,22 @@ export function handleStream(client, options, browserSession = false) {
       || !session.hadPlayback || session.playback || session.answerFrom !== undefined) return;
     session.answerFrom = soniox?.audioMs ?? 0;
     armSpeechPause(session);
+    session.gptAnswer = '';
     finalSpeech = '';
     followupState('waiting');
   }
   function activeFollowupAnswer() {
     return mode === 'followup' && live?.answerFrom !== undefined && !live.playback && !followupComplete ? live : undefined;
+  }
+  function finishGptFollowupAnswer({sequence,text,question,continues}) {
+    const answer = activeFollowupAnswer();
+    if (!answer || question !== answer.speechEpoch) return;
+    if (text) answer.gptAnswer = (answer.gptAnswer + ' ' + text).trim().slice(-2_000);
+    if (continues || sequence < answer.gptSpeechSequence) return;
+    answer.answerInProgress = false;
+    const words = answer.gptAnswer;
+    answer.gptAnswer = '';
+    judgeAnswer(answer,words);
   }
   function resetSpeechPause(session) {
     session.heardSpeech = false;
@@ -520,7 +622,8 @@ export function handleStream(client, options, browserSession = false) {
     const fail = (message) => {
       if (qa !== invitation) return;
       closeQuestions();
-      error(message + ' Soniox 전사는 계속됩니다. AI에게 다시 질문하려면 버튼을 눌러 주세요.', 'live');
+      error(message + (transcriptionModel === 'soniox' ? ' Soniox 전사는 계속됩니다.' : ' GPT-Live Transcribe 전사는 계속됩니다.') +
+        ' AI에게 다시 질문하려면 버튼을 눌러 주세요.', 'live');
       aiState('meeting');
     };
     try {
@@ -788,9 +891,14 @@ export function handleStream(client, options, browserSession = false) {
       soniox.lastAudio = Date.now();
       const start = soniox.audioMs || 0;
       soniox.audioMs = start + pcm.length / 48;
-      if (transcriptionPaused) markPausedFrame(soniox,start,soniox.audioMs,Boolean(question) && !suppressed);
-      send(soniox.ws, pcm);
-      if (mode === 'consent') {
+      const answer = activeFollowupAnswer();
+      if (soniox.gpt) soniox.gpt.push(pcm,{question:(answer ?? question)?.speechEpoch,
+        suppressed:suppressed || (mode === 'followup' && !answer)});
+      else {
+        if (transcriptionPaused) markPausedFrame(soniox,start,soniox.audioMs,Boolean(question) && !suppressed);
+        send(soniox.ws, pcm);
+      }
+      if (mode === 'consent' && soniox && !soniox.gpt) {
         // Short choices may not trigger an automatic endpoint. Finalize only after a real pause.
         if (hasVoice(pcm)) soniox.lastVoiceMs = soniox.audioMs;
         else if (soniox.lastVoiceMs !== undefined && soniox.audioMs - soniox.lastVoiceMs >= 900) {
@@ -798,11 +906,11 @@ export function handleStream(client, options, browserSession = false) {
           send(soniox.ws, {type:'finalize'});
         }
       }
-      const utterance = activeFollowupAnswer() ?? question;
-      if (utterance) finalizeAfterPause(utterance, pcm, suppressed);
+      const utterance = answer ?? question;
+      if (utterance && soniox && !soniox.gpt) finalizeAfterPause(utterance, pcm, suppressed);
     }
     if (!live) return;
-    // Soniox and the verdict gate own the participant turn in followup.
+    // The selected transcriber and the verdict gate own the participant turn in followup.
     const audio = Buffer.alloc(bytes.length).toString('base64');
     if (live.ready) return send(live.ws, { type: 'session.input_audio.append', audio });
     if (live.openAudio.length < 120 && live.openAudioBytes + pcm.length <= openAudioMaxBytes) {
@@ -826,26 +934,36 @@ export function handleStream(client, options, browserSession = false) {
         error('지원하지 않는 AI 목소리입니다. 설정에서 목소리를 다시 선택하세요.', 'stream', true);
         return finish(false);
       }
+      if (message.transcriptionModel !== undefined && !isTranscriptionModel(message.transcriptionModel)) {
+        error('지원하지 않는 전사 모델입니다. 설정에서 전사 모델을 다시 선택하세요.', 'stream', true);
+        return finish(false);
+      }
       voice = message.voice ?? DEFAULT_AI_VOICE;
       mode = message.mode;
+      // Older clients omit the field and only understand Soniox tokens.
+      if (message.transcriptionModel) transcriptionModel = message.transcriptionModel;
+      const gpt = transcriptionModel === 'gpt-live-transcribe';
+      const transcriptionKey = gpt ? options.openaiKey : options.sonioxKey;
+      const providerName = gpt ? 'OpenAI' : 'Soniox';
       transcriptionPaused = ordinaryRecording() && message.transcriptionPaused === true;
       if (mode === 'consent') {
-        if (!browserSession || !options.sonioxKey) {
-          error(browserSession ? '음성 동의 확인에 Soniox 키가 필요합니다.' : '음성 동의 확인은 로컬 웹앱에서만 사용할 수 있습니다.', 'meeting', true);
+        if (!browserSession || !transcriptionKey) {
+          error(browserSession ? '음성 동의 확인에 ' + providerName + ' 키가 필요합니다.' : '음성 동의 확인은 로컬 웹앱에서만 사용할 수 있습니다.', 'meeting', true);
           return finish(false);
         }
         consentTimer = setTimeout(() => finish(false), 20_000);
-        return startSoniox(message.timeMs);
+        return gpt ? startGptTranscription(message.timeMs) : startSoniox(message.timeMs);
       }
       const meeting = planMeeting(message.meeting);
-      if (ordinaryRecording()) return startSoniox(message.timeMs, meeting);
+      const startTranscription = () => gpt ? startGptTranscription(message.timeMs) : startSoniox(message.timeMs, meeting);
+      if (ordinaryRecording()) return startTranscription();
       if (mode === 'followup') {
-        if (!options.sonioxKey) {
-          error('참석자 전사를 시작하려면 설정에서 Soniox API 키를 입력하세요.', 'meeting', true);
+        if (!transcriptionKey) {
+          error('참석자 전사를 시작하려면 설정에서 ' + providerName + ' API 키를 입력하세요.', 'meeting', true);
           return finish(false);
         }
         if (!options.openaiKey) return error('보완 질문을 시작하려면 설정에서 OpenAI API 키를 입력하세요.', 'live', true);
-        startSoniox(message.timeMs, meeting);
+        startTranscription();
       }
       const context = message.context || '';
       const startup = mode === 'followup' ? firstQuestion : undefined;

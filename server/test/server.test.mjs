@@ -151,6 +151,214 @@ test('meeting transcribes through Soniox and flushes final tokens without starti
   assert.deepEqual(messages.find((event) => event.type === 'finished'), { type: 'finished', flushed: true });
 });
 
+test('a selected GPT recording uses only the OpenAI transcription socket and drains its last words', async t => {
+  const app = await setup(t,{config:{sonioxKey:undefined}});
+  const {messages,send} = await connect(t,app);
+  send({type:'start',mode:'meeting',timeMs:123,transcriptionModel:'gpt-live-transcribe'});
+  await nextTick();
+  assert.equal(app.providers.length,1);
+  const {url,opts,ws} = app.providers[0];
+  assert.equal(url,'wss://api.openai.com/v1/realtime?intent=transcription');
+  assert.equal(opts.headers.Authorization,'Bearer mock-openai');
+  ws.open();
+  const update = JSON.parse(ws.messages[0]);
+  assert.equal(update.type,'session.update');
+  assert.equal(update.session.audio.input.transcription.model,'gpt-live-transcribe');
+  assert.equal(update.session.audio.input.turn_detection,null);
+  assert.equal(jsonMessagesFor(messages,'ready').length,0);
+  event(ws,'session.updated',{session:update.session});
+  await nextTick();
+  assert.deepEqual(jsonMessagesFor(messages,'ready'),[{type:'ready',scope:'meeting',plansSearch:true}]);
+
+  const samples = Buffer.alloc(4_800);
+  for (let i=0; i<samples.length; i+=2) samples.writeInt16LE(4_000,i);
+  send({type:'audio',audio:samples.toString('base64')});
+  send({type:'audio',audio:samples.toString('base64')});
+  send({type:'finish'});
+  await nextTick();
+  assert.equal(jsonMessages(ws,'input_audio_buffer.commit').length,1);
+  assert.equal(jsonMessagesFor(messages,'finished').length,0);
+  event(ws,'input_audio_buffer.committed',{item_id:'utterance'});
+  event(ws,'conversation.item.input_audio_transcription.completed',{item_id:'utterance',content_index:0,transcript:'자재를 확인합니다.'});
+  await nextTick();
+  const final = jsonMessagesFor(messages,'transcription').find(message => message.final);
+  assert.equal(final?.text,'자재를 확인합니다.');
+  assert.equal(final?.offsetMs,123);
+  assert.equal(final?.startMs,0);
+  assert.equal(final?.question,false);
+  assert.deepEqual(jsonMessagesFor(messages,'finished'),[{type:'finished',flushed:true}]);
+});
+
+function jsonMessagesFor(messages,type) {
+  return messages.filter(message => message.type === type);
+}
+
+function gptReady(provider) {
+  provider.open();
+  event(provider,'session.updated',{session:jsonMessages(provider,'session.update')[0].session});
+}
+
+const audible = Buffer.from(new Int16Array(2_400).fill(4_000).buffer).toString('base64');
+const quiet = Buffer.alloc(4_800).toString('base64');
+
+test('GPT consent requires browser authorization, uses only OpenAI, and never sends captions to the client', async t => {
+  const root = await mkdtemp(join(tmpdir(),'sitenote-test-gpt-consent-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  await writeFile(join(root,'index.html'),'<title>Sitenote</title>');
+  const app = await setup(t,{config:{webRoot:root,sonioxKey:undefined}});
+  const start = {type:'start',mode:'consent',timeMs:0,transcriptionModel:'gpt-live-transcribe'};
+  const native = await connect(t,app);
+  native.send(start);
+  await nextTick();
+  assert.equal(app.providers.length,0);
+  const page = await app.request('/',undefined,{});
+  const Cookie = page.headers.get('set-cookie').split(';')[0];
+  for (const [transcript,accepted] of [['네.',true],['아니요.',false],['네?',undefined]]) {
+    const browser = await connect(t,app,{Cookie,Origin:app.base});
+    const count = app.providers.length;
+    browser.send(start);
+    await nextTick();
+    assert.equal(app.providers.length,count+1);
+    const {url,ws} = app.providers.at(-1);
+    assert.match(url,/api\.openai\.com.*intent=transcription/);
+    gptReady(ws);
+    browser.send({type:'audio',audio:audible,suppressed:true});
+    browser.send({type:'audio',audio:audible});
+    browser.send({type:'finish'});
+    await nextTick();
+    assert.equal(jsonMessages(ws,'input_audio_buffer.append').length,1);
+    assert.equal(jsonMessages(ws,'input_audio_buffer.commit').length,1);
+    event(ws,'input_audio_buffer.committed',{item_id:'consent'});
+    event(ws,'conversation.item.input_audio_transcription.delta',{item_id:'consent',delta:'네'});
+    await nextTick();
+    assert.equal(browser.messages.some(item=>item.type==='consent'),false);
+    event(ws,'conversation.item.input_audio_transcription.completed',{item_id:'consent',transcript});
+    await nextTick();
+    assert.deepEqual(browser.messages.find(item=>item.type==='consent'),accepted === undefined ? undefined : {type:'consent',accepted});
+    assert.deepEqual(browser.messages.find(item=>item.type==='finished'),{type:'finished',flushed:accepted !== undefined});
+    assert.equal(browser.messages.some(item=>['transcription','soniox'].includes(item.type)),false);
+  }
+});
+
+test('GPT followup advances using participant audio after playback and keeps the same transcription socket', async t => {
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:0});
+  const client = new MockProvider();
+  const gpt = new MockProvider();
+  const voices = [];
+  const requests = [];
+  const question1 = '누가 담당하나요?';
+  const question2 = '언제 끝나나요?';
+  client.open();
+  t.after(()=>client.close());
+  handleStream(client,{...keys,sonioxKey:undefined,
+    upstream(url) {
+      assert.match(url,/api\.openai\.com/);
+      if (url.includes('intent=transcription')) return gpt;
+      const ws = new MockProvider(); voices.push(ws); return ws;
+    },
+    transport:async (_url,{body,signal}) => {
+      let respond;
+      const pending = new Promise(resolve=>{ respond = verdict=>resolve(Response.json({status:'completed',output:[{
+        type:'message',content:[{type:'output_text',text:JSON.stringify({verdict})}],
+      }]})); });
+      requests.push({input:JSON.parse(JSON.parse(body).input),signal,respond});
+      return pending;
+    },
+  });
+  event(client,'start',{mode:'followup',timeMs:0,transcriptionModel:'gpt-live-transcribe',
+    context:'요약 초안\n'+JSON.stringify({questions:[question1,question2]})});
+  assert.equal(voices.length,1);
+  voices[0].open();
+  assert.deepEqual(voices[0].messages,[]);
+  gptReady(gpt);
+  const speakQuestion = (ws,text,id) => {
+    reply(ws,id,text);
+    event(client,'playback',{active:true});
+    event(client,'audio',{audio:audible});
+    assert.equal(jsonMessages(gpt,'input_audio_buffer.append').filter(({audio})=>audio===audible).length,requests.length);
+    event(client,'playback',{active:false});
+    t.mock.timers.tick(1_200);
+  };
+  let previous = null;
+  const answer = (id,transcript) => {
+    for (let i=0;i<9;i++) event(client,'audio',{audio:quiet});
+    event(gpt,'input_audio_buffer.committed',{item_id:id,previous_item_id:previous}); previous = id;
+    event(gpt,'conversation.item.input_audio_transcription.completed',{item_id:id,transcript});
+  };
+  speakQuestion(voices[0],question1,'one');
+  event(client,'audio',{audio:audible});
+  answer('a','김 대리입니다.');
+  assert.equal(requests[0]?.input.answer,'김 대리입니다.');
+  event(client,'audio',{audio:audible});
+  assert.equal(requests[0].signal.aborted,true);
+  requests[0].respond('advance');
+  answer('b','김 대리가 담당합니다.');
+  assert.equal(requests[1]?.input.question,question1);
+  assert.match(requests[1]?.input.answer,/김 대리입니다.*담당합니다/u);
+  requests[1].respond('advance');
+  await nextTick();
+  assert.equal(voices.length,2);
+  assert.equal(gpt.readyState,1);
+  voices[1].open();
+  speakQuestion(voices[1],question2,'two');
+  event(client,'audio',{audio:audible});
+  answer('c','금요일입니다.');
+  assert.equal(requests[2]?.input.question,question2);
+  requests[2].respond('complete');
+  await nextTick();
+  assert.equal(jsonMessages(client,'followup_state').at(-1)?.state,'complete');
+  assert.deepEqual(jsonMessages(client,'transcription').map(({text,final,question})=>[text,final,question]),
+    [['김 대리입니다.',true,false],['김 대리가 담당합니다.',true,false],['금요일입니다.',true,false]]);
+  event(client,'finish');
+  assert.deepEqual(jsonMessages(client,'finished'),[]);
+  event(voices[1],'session.closed',{reason:'close_requested'});
+  assert.deepEqual(jsonMessages(client,'finished'),[{type:'finished',flushed:true}]);
+});
+
+test('GPT recording sends two successive questions through the existing voice reply loop while transcription is paused', async t => {
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:0});
+  const client = new MockProvider();
+  const gpt = new MockProvider();
+  let voice;
+  client.open();
+  handleStream(client,{...keys,sonioxKey:undefined,upstream: url => url.includes('intent=transcription') ? gpt : (voice=new MockProvider())});
+  t.after(()=>client.close());
+  event(client,'start',{mode:'personal',timeMs:0,transcriptionModel:'gpt-live-transcribe'});
+  gpt.open();
+  event(gpt,'session.updated',{session:jsonMessages(gpt,'session.update')[0].session});
+  const pcm = (amplitude) => {
+    const frame = Buffer.alloc(4_800);
+    for (let i=0;i<frame.length;i+=2) frame.writeInt16LE(amplitude,i);
+    event(client,'audio',{audio:frame.toString('base64')});
+    t.mock.timers.tick(100);
+  };
+  event(client,'transcription_pause',{paused:true});
+  pcm(4_000);
+  assert.equal(jsonMessages(gpt,'input_audio_buffer.append').length,0);
+  event(client,'ask',{timeMs:Date.now()});
+  await Promise.resolve();
+  const questions = ['언제 시작하나요?','누가 참석하나요?'];
+  for (const [i,question] of questions.entries()) {
+    pcm(4_000);
+    for (let j=0;j<9;j++) pcm(0);
+    assert.equal(jsonMessages(gpt,'input_audio_buffer.commit').length,i+1);
+    const item_id = `question-${i}`;
+    event(gpt,'input_audio_buffer.committed',{item_id, previous_item_id:i ? `question-${i-1}` : null});
+    event(gpt,'conversation.item.input_audio_transcription.completed',{item_id,transcript:question});
+    const search = jsonMessages(client,'search').at(-1);
+    assert.equal(search?.query,question);
+    event(client,'search_result',{id:search.id,context:''});
+    voice.open();
+    assert.equal(inputQuestion(questionConfig(voice)),question);
+    reply(voice,item_id,'확인했습니다.');
+    finishReply(t,voice);
+    event(client,'question_ready');
+  }
+  assert.equal(gpt.readyState,1);
+  assert.deepEqual(jsonMessages(client,'transcription').map(({text,question})=>[text,question]),
+    questions.map(question=>[question,true]));
+});
+
 test('followup requests model-generated opening question, skip, and handles errors without leaking keys', async (t) => {
   const app = await setup(t);
   const { messages, send } = await connect(t, app);
@@ -235,8 +443,8 @@ test('personal recording requires Soniox and does not connect OpenAI without inv
 test('invalid requests are bounded and upstream failures surface user-safe errors', async (t) => {
   assert.throws(() => createApp({ accessToken: 'short' }), /32자/);
   const app = await setup(t, { transport: async () => new Response('secret rejected', { status: 429 }) });
-  const oversized = await app.request('/summary', { kind: 'meeting', context: 'x'.repeat(200_001) });
-  assert.equal(oversized.status, 400);
+  const oversized = await app.request('/summary', { kind: 'meeting', context: 'x'.repeat(8 * 1024 * 1024) });
+  assert.equal(oversized.status, 413);
   const textFailure = await app.request('/summary', { kind: 'meeting', context });
   assert.equal(textFailure.status, 502);
   assert.doesNotMatch(JSON.stringify(await textFailure.json()), /secret/);

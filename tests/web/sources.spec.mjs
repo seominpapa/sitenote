@@ -158,6 +158,9 @@ test('voice references are the matched historical originals, readable during rec
     await page.goto('http://127.0.0.1:' + server.address().port);
     await expect(page.getByText('로컬 서버 연결됨')).toBeVisible();
     await seedLibrary(page);
+    await page.getByRole('button',{name:'설정',exact:true}).click();
+    await page.getByRole('combobox',{name:'회의 녹음 전사 모델'}).selectOption('soniox');
+    await page.getByRole('button',{name:'Sitenote 홈'}).click();
     await page.getByLabel('회의 제목', {exact:true}).fill(activeTitle);
     await page.getByLabel('회의 프로젝트').fill(project);
     await page.getByRole('button', {name:'회의 시작'}).click();
@@ -221,6 +224,7 @@ test('voice references are the matched historical originals, readable during rec
     await expect(sources.getByRole('button', {name:/출입구 배치 회의/})).toBeVisible();
     await page.getByRole('button', {name:'AI 질문 닫기'}).click();
     await page.getByRole('button', {name:'녹음 종료'}).click();
+    await page.getByRole('button', {name:'이대로 마치기',exact:true}).click();
     await expect(page.getByRole('heading', {name:summaryTitle})).toBeVisible();
     expect(summarySource).not.toContain(original);
     expect(summarySource).not.toContain(corroborating);

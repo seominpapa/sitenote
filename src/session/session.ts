@@ -1,5 +1,6 @@
-import { isOriginalSourceRef, isSourceRef, type Turn, type VoiceSearchPlan } from '../records/core.ts';
+import { isOriginalSourceRef, isSourceRef, safeId, type Turn, type VoiceSearchPlan } from '../records/core.ts';
 import type { AiVoice } from '../../server/voices.mjs';
+import type { TranscriptionModel } from '../../server/transcription-models.mjs';
 import type { MeetingQuestionHistory, MeetingRecap } from '../meeting-history.ts';
 import { liveTranscript, sonioxTranscript, type LiveEvent, type SonioxToken } from './transcript.ts';
 
@@ -51,6 +52,7 @@ type Options = {
   token: string;
   mode: Mode;
   voice?: AiVoice;
+  transcriptionModel?: TranscriptionModel;
   audio: Audio;
   /** Local 24 kHz PCM16 microphone audio, positioned on the note's transcript timeline. */
   archiveMeetingFrame?: (startSample: number, pcmBase64: string) => void;
@@ -67,6 +69,7 @@ type Options = {
 type Incoming =
   | {type:'ready'; scope:'meeting'|'live'; plansSearch?: boolean}
   | {type:'soniox'; tokens: SonioxToken[]; offsetMs: number; streamId: string}
+  | {type:'transcription'; streamId:string; sequence:number; offsetMs:number; startMs:number; text:string; final:boolean; question:boolean}
   | {type:'live'; event: LiveEvent; offsetMs: number; streamId: string; refs?: unknown; quotedRefs?: unknown}
   | {type:'audio'; audio: string}
   | {type:'search'; id: string; query: string; questionStart?: number; plan?: VoiceSearchPlan}
@@ -355,6 +358,25 @@ export function createVoiceSession(options: Options) {
           publishPartials();
         }
         break;
+      case 'transcription': {
+        if (options.transcriptionModel !== 'gpt-live-transcribe' || (mode === 'followup' && event.question) ||
+          typeof event.streamId !== 'string' || event.streamId.length > 80 || !safeId.test(event.streamId) ||
+          !Number.isSafeInteger(event.sequence) || event.sequence < 1 ||
+          !Number.isFinite(event.offsetMs) || event.offsetMs < 0 || !Number.isFinite(event.startMs) || event.startMs < 0 ||
+          typeof event.text !== 'string' || event.text.length > 12_000 ||
+          typeof event.final !== 'boolean' || typeof event.question !== 'boolean') break;
+        if (state.transcriptionPaused && !event.final && !event.question) break;
+        firstAudioAt ??= event.offsetMs;
+        const id = 'gpt-stt-' + event.streamId + '-' + event.sequence;
+        const turn: Turn = {id, timeMs:firstAudioAt + event.startMs, text:event.text,
+          role:mode === 'personal' ? 'user' : 'speaker',
+          section:mode === 'meeting' && event.question ? 'meeting-ai' : mode};
+        const others = sonioxPartials.filter(part => part.id !== id);
+        sonioxPartials = !event.final && turn.text.trim() ? [...others,turn].slice(-8) : others;
+        if (event.final && turn.text.trim()) enqueue([turn]);
+        publishPartials();
+        break;
+      }
       case 'live':
         if (!wantsAi || !event.event || typeof event.streamId !== 'string' || !Number.isFinite(event.offsetMs)) break;
         if (event.event.type === 'session.input_transcript.delta') break;
@@ -471,6 +493,7 @@ export function createVoiceSession(options: Options) {
     const sendStart = () => {
       if (socket !== current || endTask || finishTask) return;
       if (!send({type:'start',mode,timeMs:time(),...(options.voice ? {voice:options.voice} : {}),
+        ...(options.transcriptionModel && {transcriptionModel:options.transcriptionModel}),
         meeting:recordingDetails(),
         ...(state.transcriptionPaused ? {transcriptionPaused:true} : {}),
         ...(onDemand ? {} : {context:options.getContext()})},current)) {

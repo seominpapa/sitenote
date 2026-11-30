@@ -3,7 +3,8 @@ import { createServer } from 'node:http';
 import { createServer as createSecureServer } from 'node:https';
 import WebSocket, { WebSocketServer } from 'ws';
 import { handleStream } from './stream.mjs';
-import { textResult, validTextRequest } from './text.mjs';
+import { SummaryContextOverflow, SummaryOutputLimit, textResult, validTextRequest } from './text.mjs';
+import { summaryContextTooLarge, summaryRequestBytes } from './summary-policy.mjs';
 import { createLocalWeb } from './web.mjs';
 import { createKeyStore, parseKeys } from './keys.mjs';
 import { categoryResult, validCategories } from './categories.mjs';
@@ -15,7 +16,8 @@ import { makeSpeakerMatcher, parseSpeakerRequest, speakerRequestBytes } from './
 const digest = (secret) => createHash('sha256').update(secret).digest();
 const maxBytes = 200_000;
 const textRoutes = new Map([
-  ['/summary', { size:maxBytes, valid:data => validTextRequest('/summary', data), result:(data, options) => textResult('/summary', data, options) }],
+  ['/summary', { size:summaryRequestBytes, valid:data => validTextRequest('/summary', data),
+    result:(data, options, signal) => textResult('/summary', data, options, signal) }],
   ['/answer', { size:maxBytes, valid:data => validTextRequest('/answer', data), result:(data, options) => textResult('/answer', data, options) }],
   ['/categories', { size:110_000, rate:10, valid:validCategories, result:categoryResult }],
   ['/followup', { size:58_000, rate:12, valid:validTypedFollowup, result:typedFollowupResult }],
@@ -27,6 +29,8 @@ function json(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
+const oversizedBody = Symbol('oversizedBody');
+
 async function readJson(req, limit = maxBytes) {
   const chunks = [];
   let size = 0;
@@ -34,7 +38,7 @@ async function readJson(req, limit = maxBytes) {
     size += chunk.length;
     if (size > limit) {
       req.resume();
-      return null;
+      return oversizedBody;
     }
     chunks.push(chunk);
   }
@@ -87,6 +91,7 @@ export function createApp(config) {
 
   const streams = new WebSocketServer({ noServer: true, maxPayload: 200_000, perMessageDeflate: false });
   let textPending = 0;
+  let summaryReading = 0;
   let previewPending = false;
   let speakerPending = false;
   async function compareSpeakers(req, res) {
@@ -164,17 +169,32 @@ export function createApp(config) {
     const route = textRoutes.get(path);
     if (req.method !== 'POST' || !route) return json(res, 404, { error: '요청을 찾을 수 없습니다.' });
     const {size, rate, valid, result} = route;
+    const tooLarge = () => json(res, 413, {code:summaryContextTooLarge, error:'한 번에 요약할 수 있는 입력 크기를 넘었습니다.'});
+    const summary = path === '/summary';
+    if (summary && Number(req.headers['content-length']) > size) return tooLarge();
     if (!jsonType(req, size)) return json(res, 400, { error: 'JSON 요청 형식 또는 크기를 확인하세요.' });
     if (!options.openaiKey) return json(res, 503, { error: '서버에 OpenAI API 키가 없습니다.' });
-    const data = await readJson(req, size).catch(() => null);
+    if (summary && (summaryReading >= 2 || textPending >= 2)) return json(res, 429, {error:'조금 뒤에 다시 분석해 주세요.'});
+    if (summary) summaryReading++;
+    const data = await readJson(req, size).catch(() => null).finally(() => { if (summary) summaryReading--; });
+    if (summary && data === oversizedBody) return tooLarge();
     if (!valid(data)) return json(res, 400, { error: '요청 항목 또는 길이를 확인하세요.' });
     if (textPending >= 2 || (rate && !allow(path, rate)) || !allow('text', 24)) return json(res, 429, { error: '조금 뒤에 다시 분석해 주세요.' });
     textPending++;
+    const control = summary ? new AbortController() : undefined;
+    const stop = () => control?.abort();
+    if (control) res.once('close',stop);
     try {
-      return json(res, 200, await result(data, options));
-    } catch {
+      if (res.destroyed) return;
+      const output = await result(data, options, control?.signal);
+      if (!res.destroyed) return json(res, 200, output);
+    } catch (error) {
+      if (res.destroyed) return;
+      if (error instanceof SummaryContextOverflow) return tooLarge();
+      if (error instanceof SummaryOutputLimit) return json(res, 502, {error:'요약 모델 응답이 출력 한도에 도달해 끝나지 않았습니다. 원문은 저장되어 있습니다.'});
       return json(res, 502, { error: '텍스트 처리에 실패했습니다. 모델 권한과 서버 연결을 확인하세요.' });
     } finally {
+      if (control) res.off('close',stop);
       textPending--;
     }
   };

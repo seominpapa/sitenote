@@ -111,6 +111,9 @@ test('starts personal recording on Soniox, invites GPT once, then keeps recordin
   try {
     await page.goto('http://127.0.0.1:' + server.address().port);
     await expect(page.getByText('로컬 서버 연결됨')).toBeVisible();
+    await page.getByRole('button', {name:'설정', exact:true}).click();
+    await page.getByRole('combobox', {name:'개인 녹음 전사 모델'}).selectOption('soniox');
+    await page.getByRole('button', {name:'Sitenote 홈'}).click();
     await expect(page.getByRole('button', {name: '개인 대화 시작'})).toBeDisabled();
     await page.getByLabel('개인 대화 제목', {exact: true}).fill(title);
     await page.getByRole('button', {name: '개인 대화 시작'}).click();
@@ -123,7 +126,7 @@ test('starts personal recording on Soniox, invites GPT once, then keeps recordin
     const saveResponse = page.waitForResponse(response => response.url().endsWith('/settings/keys'));
     await page.getByRole('button', {name: 'API 키 저장'}).click();
     const response = await saveResponse;
-    expect(await response.json()).toEqual({ok: true, providers: {live: true, soniox: true, text: true}});
+    expect(await response.json()).toMatchObject({ok: true, providers: {live: true, soniox: true, text: true}});
     await expect(page.getByText('API 키를 저장했습니다.')).toBeVisible();
     await expect(openai).toHaveValue('');
     await expect(soniox).toHaveValue('');

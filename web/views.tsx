@@ -17,12 +17,16 @@ import { useMeetingPlayback } from './meeting-playback.tsx';
 import { findSimilarMeetingTurns } from './speaker-match.ts';
 import { VoiceSettings } from './voice-settings.tsx';
 import type { AiVoice } from '../server/voices.mjs';
+import type { TranscriptionModel } from '../server/transcription-models.mjs';
+import { TranscriptionSettings, transcriptionModelName, type ChangeTranscriptionPreference, type TranscriptionPreferences } from './transcription-settings.tsx';
 
 export type LibraryView = 'date' | 'category';
 export const categoryBatchLimit = 120;
 const describe = (record: RecordData) => [date.format(new Date(record.createdAt)), record.project].filter(Boolean).join(' · ');
 
 type StartRecording = (title: string, project?: string, keepAudio?: boolean) => void;
+export type RecordingDraft = { title: string; project: string; keepAudio: boolean };
+type ChangeDraft = (change: Partial<RecordingDraft>) => void;
 
 function MeetingAudioOption({checked, disabled, onChange}: {
   checked: boolean; disabled: boolean; onChange: (checked: boolean) => void;
@@ -43,25 +47,26 @@ function MeetingAudioOption({checked, disabled, onChange}: {
   </div>;
 }
 
-function RecordingForm({ titlePrefix, placeholder, start, disabled }: {
+function RecordingForm({ titlePrefix, placeholder, start, disabled, draft, change }: {
   titlePrefix: '개인 대화' | '회의'; placeholder: string; start: StartRecording; disabled: boolean;
+  draft: RecordingDraft; change: ChangeDraft;
 }) {
-  const [title, setTitle] = useState('');
-  const [project, setProject] = useState('');
-  const [keepAudio, setKeepAudio] = useState(false);
+  const {title, project, keepAudio} = draft;
   return <form className="recording-form" onSubmit={event => {
     event.preventDefault();
-    if (title.trim()) start(title.trim(), project.trim() || undefined, keepAudio);
+    if (!disabled && title.trim()) start(title.trim(), project.trim() || undefined, keepAudio);
   }}>
-    <label>{titlePrefix} 제목<input value={title} onChange={event => setTitle(event.target.value)} maxLength={120} placeholder={placeholder} required /></label>
-    <label>{titlePrefix} 프로젝트<input value={project} onChange={event => setProject(event.target.value)} maxLength={120} placeholder="선택 입력" /></label>
-    {titlePrefix === '회의' && <MeetingAudioOption checked={keepAudio} disabled={disabled} onChange={setKeepAudio} />}
+    <label>{titlePrefix} 제목<input value={title} onChange={event => change({title:event.target.value})} maxLength={120} placeholder={placeholder} disabled={disabled} required /></label>
+    <label>{titlePrefix} 프로젝트<input value={project} onChange={event => change({project:event.target.value})} maxLength={120} placeholder="선택 입력" disabled={disabled} /></label>
+    {titlePrefix === '회의' && <MeetingAudioOption checked={keepAudio} disabled={disabled} onChange={keepAudio => change({keepAudio})} />}
     <button className="button primary" disabled={disabled || !title.trim()}>{titlePrefix} 시작 <Icon name="arrow" /></button>
   </form>;
 }
 
-export function StartCards({ startPersonal, startMeeting, disabled }: {
+export function StartCards({ startPersonal, startMeeting, disabled, drafts, changeDraft }: {
   startPersonal: StartRecording; startMeeting: StartRecording; disabled: boolean;
+  drafts: Record<'personal'|'meeting', RecordingDraft>;
+  changeDraft(mode: 'personal'|'meeting', change: Partial<RecordingDraft>): void;
 }) {
   return <>
     <section className="intro">
@@ -75,13 +80,15 @@ export function StartCards({ startPersonal, startMeeting, disabled }: {
         <div className="card-top"><span className="tile-icon"><Icon name="mic" /></span></div>
         <h2>개인 대화</h2>
         <p>생각이나 대화를 음성으로 기록하고, 필요할 때 AI에게 질문하세요.</p>
-        <RecordingForm titlePrefix="개인 대화" placeholder="예: 현장 자동화 아이디어" start={startPersonal} disabled={disabled} />
+        <RecordingForm titlePrefix="개인 대화" placeholder="예: 현장 자동화 아이디어" start={startPersonal} disabled={disabled}
+          draft={drafts.personal} change={change => changeDraft('personal', change)} />
       </section>
       <section className="start-card meeting">
         <div className="card-top"><span className="tile-icon"><Icon name="people" /></span></div>
         <h2>회의 녹음</h2>
         <p>발언을 실시간으로 옮기고, 필요한 순간에만 AI를 부릅니다.</p>
-        <RecordingForm titlePrefix="회의" placeholder="예: 주간 공정 회의" start={startMeeting} disabled={disabled} />
+        <RecordingForm titlePrefix="회의" placeholder="예: 주간 공정 회의" start={startMeeting} disabled={disabled}
+          draft={drafts.meeting} change={change => changeDraft('meeting', change)} />
       </section>
     </div>
   </>;
@@ -413,9 +420,10 @@ function voiceStatus(status: Snapshot, mode: Mode, invited: boolean) {
   return phases[status.phase];
 }
 
-export function Voice({ session, status, mode, record, evidence, finish, busy, aiAvailable, readMeter, withAudio }: {
+export function Voice({ session, status, mode, record, evidence, finish, busy, aiAvailable, readMeter, withAudio, transcriptionModel }: {
   session: ReturnType<typeof createVoiceSession>; status: Snapshot; mode: Mode;
   record: RecordData; evidence: Evidence[]; finish: () => void; busy: boolean; aiAvailable: boolean;
+  transcriptionModel: TranscriptionModel;
   readMeter: ReadMeter;
   withAudio(action: () => void | Promise<void>): void;
 }) {
@@ -438,16 +446,18 @@ export function Voice({ session, status, mode, record, evidence, finish, busy, a
   const sources = pastSources(record.id, evidence);
   const latestAnswer = record.turns.findLast(turn => turn.role === 'ai');
   const micStatus = status.paused || status.micMuted ? '일시정지' : status.capturing && !stopping ? '녹음 중' : '대기 중';
-  const sonioxStatus = status.paused || status.micMuted ? 'Soniox 답변 전사 일시정지' : lost ? 'Soniox 답변 전사 연결 끊김'
-    : stopping ? 'Soniox 마지막 전사 저장 중'
+  const modelName = transcriptionModelName[transcriptionModel];
+  const followupTranscriptionStatus = status.paused || status.micMuted ? `${modelName} 답변 전사 일시정지` : lost ? `${modelName} 답변 전사 연결 끊김`
+    : stopping ? `${modelName} 마지막 전사 저장 중`
     : status.playback ? 'AI 질문을 재생하는 중입니다.'
     : status.liveReady && status.followupState === 'prompting' ? '질문이 끝나면 답변을 전사합니다.'
-    : status.sonioxReady && status.capturing ? 'Soniox 답변 전사 중' : 'Soniox 전사 연결 중';
+    : status.sonioxReady && status.capturing ? `${modelName} 답변 전사 중` : `${modelName} 전사 연결 중`;
   return <section className="page-stack voice-layout">
     <div className="voice-controls">
       <div className="page-heading recording">
         <h1 className="record-title" title={mode === 'followup' ? undefined : record.title}>{mode === 'followup' ? '보충 질문' : record.title}</h1>
-        <p className="muted">{mode === 'meeting' ? '회의 녹음' : mode === 'personal' ? '개인 대화 녹음' : '실시간 음성 노트'}</p>
+        <p className="muted">{mode === 'meeting' ? '회의 녹음' : mode === 'personal' ? '개인 대화 녹음' : '실시간 음성 노트'}
+          {mode !== 'followup' && ` · ${modelName} 전사`}</p>
         <p className="recording-status" data-testid="voice-status" role="status"><span className={status.capturing ? 'dot active' : 'dot'} />{voiceStatus(status, mode, aiInvited)}</p>
         {aiInvited && status.transcriptionPaused && <p className="muted" role="status">{mode === 'meeting' ? '회의 전사 일시정지' : '개인 대화 전사 일시정지'}</p>}
         {mode === 'followup' && !status.paused && <>
@@ -484,7 +494,9 @@ export function Voice({ session, status, mode, record, evidence, finish, busy, a
       <VoiceSources sources={sources} quoted={latestAnswer ? currentQuotedRefs(latestAnswer, sources) : undefined} />
     </div>
     <div className="section-heading"><h2>실시간 원문</h2><small className="muted">{status.saving ? '원문 저장 중' : '브라우저에 저장'}</small></div>
-    {mode === 'followup' && <p className="muted" data-testid="soniox-status" role="status">{sonioxStatus} · 참가자 답변은 화자별로 기록됩니다.</p>}
+    {mode === 'followup' && <p className="muted" data-testid={transcriptionModel === 'soniox' ? 'soniox-status' : 'followup-transcription-status'} role="status">
+      {followupTranscriptionStatus} · {transcriptionModel === 'soniox' ? '참가자 답변은 화자별로 기록됩니다.' : '참가자 답변은 화자 번호 없이 기록됩니다.'}
+    </p>}
     <div ref={transcript} className="live-transcript" role="region" aria-label="실시간 원문" tabIndex={0}>
       <div>
         {!record.turns.length && !status.partials.length && <div className="empty">아직 전사된 발언이 없습니다.</div>}
@@ -663,13 +675,15 @@ function SpeakerNames({record, busy, rename}: {record: RecordData; busy: boolean
 
 type NoteEdits = { title?: string; project?: string; allowInMeetings?: boolean; categoryPath?: string };
 
-export function Detail({ record, related, part, busy, open, back, summarize, correctTranscript, followup, offerFollowup, followupIssue, consentAudio,
-  typedFollowup, typedAIAvailable, openTypedFollowup, closeTypedFollowup, loadTypedFollowup, saveTypedFollowup,
+export function Detail({ record, related, part, busy, open, back, summarize, summaryStatus, correctTranscript, followup, offerFollowup, followupIssue, consentAudio,
+  typedFollowup, typedAIAvailable, openTypedFollowup, closeTypedFollowup, completeTypedFollowup, resumeTypedFollowup, loadTypedFollowup, saveTypedFollowup,
   dismissFollowup, keySettings, save, rename, reassign, speakerMatch, remove }: {
   record: RecordData; related: Evidence[]; part?: string; busy: boolean; open: Jump; back: () => void; summarize: () => void;
+  summaryStatus?: {working?: boolean; issue?: string};
   correctTranscript?: () => void; followup: () => void;
   offerFollowup: boolean; followupIssue?: string; consentAudio?: ConsentAudio; dismissFollowup: () => void; keySettings: () => void;
   typedFollowup: boolean; typedAIAvailable: boolean; openTypedFollowup(): void; closeTypedFollowup(): void;
+  completeTypedFollowup(): void; resumeTypedFollowup(): void;
   loadTypedFollowup(): Promise<RecordData | undefined>; saveTypedFollowup(pair: TypedPair): Promise<void>;
   save(edits: NoteEdits): void; rename(speakerId: string, name: string): void; remove(): void;
   reassign(edit: (latest: RecordData) => RecordData): Promise<void>; speakerMatch?: boolean;
@@ -700,12 +714,13 @@ export function Detail({ record, related, part, busy, open, back, summarize, cor
       <p className="muted">{describe(record)}</p>
       {record.category && <p className="muted">분류: {record.category.join(' / ')}</p>}
       <div className="actions">
-        <button className="button primary" disabled={busy || !record.turns.length} onClick={summarize}>{busy ? '처리 중…' : record.summary ? '요약 다시 만들기' : '요약 만들기'}</button>
+        <button className="button primary" disabled={busy || summaryStatus?.working || offerFollowup || typedFollowup || !record.turns.length}
+          onClick={summarize}>{summaryStatus?.working ? '요약 생성 중…' : record.summary ? '요약 다시 만들기' : '요약 만들기'}</button>
         {correctTranscript && <button className="button quiet" disabled={busy} onClick={correctTranscript}
           aria-describedby="transcript-correction-help">전사 보정</button>}
         {!offerFollowup && !typedFollowup && record.kind === 'meeting' && !record.originalFilename && !!original.length && <>
-          <button className="button quiet" disabled={busy} onClick={followup}>보충 질문하기</button>
-          <button className="button quiet" disabled={busy} onClick={openTypedFollowup}>글로 보충하기</button>
+          <button className="button quiet" disabled={busy || summaryStatus?.working} onClick={followup}>보충 질문하기</button>
+          <button className="button quiet" disabled={busy || summaryStatus?.working} onClick={openTypedFollowup}>글로 보충하기</button>
         </>}
         <button className="button quiet" onClick={() => exportRecord(record)}><Icon name="download" /> Markdown 내보내기</button>
         {record.originalFilename && !part && <OriginalFile id={record.id} />}
@@ -715,9 +730,12 @@ export function Detail({ record, related, part, busy, open, back, summarize, cor
     {offerFollowup && <FollowupInvitation issue={followupIssue} prepared={consentAudio} accept={followup} typeAnswer={openTypedFollowup}
       dismiss={dismissFollowup} keySettings={keySettings} />}
     {typedFollowup && <TypedFollowup aiAvailable={typedAIAvailable} hasCachedQuestions={!!pendingTypedQuestions(record).length}
-      busy={busy} load={loadTypedFollowup} save={saveTypedFollowup} close={closeTypedFollowup} />}
+      busy={busy || !!summaryStatus?.working} load={loadTypedFollowup} save={saveTypedFollowup} close={closeTypedFollowup}
+      complete={completeTypedFollowup} resume={resumeTypedFollowup} />}
     <section id="summary" className="summary" tabIndex={-1}>
       <h2>요약</h2>
+      {summaryStatus?.working && <p className="muted" role="status">저장된 원문으로 요약을 생성하고 있습니다.</p>}
+      {summaryStatus?.issue && <p className="notice" role="alert">{summaryStatus.issue}</p>}
       {record.summaryNeedsSpeakerRefresh && <p className="notice">발언의 화자가 바뀌었습니다. 새 화자를 반영하려면 ‘요약 다시 만들기’를 누르세요.</p>}
       {part && summarySourceEvidence(record,part) && <p className="notice">요약에만 있는 내용 · 원문에서 확인되지 않았습니다.</p>}
       {summary.length ? summary : <p className="muted">아직 요약이 없습니다.</p>}
@@ -820,10 +838,11 @@ function KeyField({ name, provider, purpose, configured }: {
   </div>;
 }
 
-export function Settings({ health, checked, busy, refresh, save, voice, changeVoice }: {
+export function Settings({ health, checked, busy, refresh, save, voice, changeVoice, transcriptionPreferences, changeTranscription }: {
   health?: Health; checked: boolean; busy: boolean; refresh: () => void;
   save: (keys: ProviderKeys, resetForm: () => void) => void;
   voice: AiVoice; changeVoice: (value: AiVoice) => void;
+  transcriptionPreferences: TranscriptionPreferences; changeTranscription: ChangeTranscriptionPreference;
 }) {
   const [inputError, setInputError] = useState('');
   return <section className="page-stack" aria-label="설정">
@@ -840,9 +859,9 @@ export function Settings({ health, checked, busy, refresh, save, voice, changeVo
         save({ ...(openaiKey && { openaiKey }), ...(sonioxKey && { sonioxKey }) }, () => form.reset());
       }}>
         <fieldset disabled={!health || !checked || busy}>
-          <KeyField name="openaiKey" provider="OpenAI" purpose="AI 음성 답변, 기록 요약 및 자동 분류"
+          <KeyField name="openaiKey" provider="OpenAI" purpose="GPT-Live-Transcribe 전사, AI 음성 답변, 기록 요약 및 자동 분류"
             configured={health && health.providers.live && health.providers.text} />
-          <KeyField name="sonioxKey" provider="Soniox" purpose="개인 대화, 회의 및 보충 질문 답변 전사"
+          <KeyField name="sonioxKey" provider="Soniox" purpose="Soniox를 선택한 녹음과 회의 후 음성 응답 전사"
             configured={health?.providers.soniox} />
           <button type="submit" className="button primary">{busy ? '저장 중…' : 'API 키 저장'}</button>
         </fieldset>
@@ -851,6 +870,7 @@ export function Settings({ health, checked, busy, refresh, save, voice, changeVo
         <p className="muted">표시된 상태는 키가 설정됐는지를 알려줍니다. 키의 유효성과 서비스 연결은 해당 기능을 실행할 때 확인됩니다.</p>
       </form>
     </div>
+    <TranscriptionSettings preferences={transcriptionPreferences} change={changeTranscription} disabled={busy} />
     <VoiceSettings voice={voice} change={changeVoice} disabled={busy} canPreview={!!health?.providers.live} />
     <p className="muted">원문과 요약은 로컬 PC에 저장됩니다. 웹앱과 데스크톱 앱은 기록을 따로 보관하며, 다른 브라우저와도 자동으로 동기화되지 않습니다.</p>
   </section>;

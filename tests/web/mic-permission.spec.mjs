@@ -36,6 +36,9 @@ test('finishing a meeting closes a pending microphone request and discards its e
       });
     });
     await page.goto('http://127.0.0.1:' + server.address().port);
+    await page.getByRole('button',{name:'설정',exact:true}).click();
+    await page.getByRole('combobox',{name:'회의 녹음 전사 모델'}).selectOption('soniox');
+    await page.getByRole('button',{name:'Sitenote 홈'}).click();
     await page.getByLabel('회의 제목', {exact:true}).fill('권한 요청 중 종료');
     await page.getByRole('button',{name:'회의 시작'}).click();
     await expect.poll(() => page.evaluate(() => window.micRequests)).toBe(1);

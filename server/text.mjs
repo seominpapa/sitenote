@@ -1,3 +1,5 @@
+import { summaryRequestBytes } from './summary-policy.mjs';
+
 const citations = /\[record:[a-zA-Z0-9_:.~-]{1,150}#[a-zA-Z0-9_:.~-]{1,150}\]/g;
 const sourceTitle = /^(\[record:[a-zA-Z0-9_:.~-]{1,150}#[a-zA-Z0-9_:.~-]{1,150}\])(?:\s|$)/;
 
@@ -25,13 +27,18 @@ export const validString = (value, max, required = false) =>
   typeof value === 'string' && value.length <= max && (!required || Boolean(value.trim()));
 
 export function validTextRequest(path, data) {
-  if (!data || !validString(data.context, 45_000, path === '/summary')) return false;
-  if (path === '/summary') return ['personal', 'meeting'].includes(data.kind);
+  if (path === '/summary') return data && validString(data.context, summaryRequestBytes, true)
+    && ['personal', 'meeting'].includes(data.kind) && (data.stage === undefined || data.stage === 'partial');
+  if (!data || !validString(data.context, 45_000)) return false;
   return validString(data.question, 2_000, true)
     && (data.history === undefined || validString(data.history, 8_000));
 }
 
-export async function providerText(options, {instructions, input, maxTokens, schema, signal = AbortSignal.timeout(60_000)}) {
+export class SummaryContextOverflow extends Error {}
+export class SummaryOutputLimit extends Error {}
+
+export async function providerText(options, {instructions, input, maxTokens, schema, fullContext = false,
+  signal = AbortSignal.timeout(60_000)}) {
   const response = await options.transport('https://api.openai.com/v1/responses', {
     method: 'POST',
     headers: {
@@ -43,13 +50,23 @@ export async function providerText(options, {instructions, input, maxTokens, sch
       instructions,
       input: JSON.stringify(input),
       store: false,
+      ...(fullContext && {truncation:'disabled'}),
       max_output_tokens: maxTokens,
       ...(schema ? { text: { format: schema } } : {}),
     }),
     signal,
   });
-  if (!response.ok) throw new Error('text provider unavailable');
+  if (!response.ok) {
+    if (fullContext && response.status === 400) {
+      const reason = await response.json().catch(() => null);
+      if (reason?.error?.code === 'context_length_exceeded') throw new SummaryContextOverflow();
+    }
+    throw new Error('text provider unavailable');
+  }
   const result = await response.json();
+  if (fullContext && result.status === 'incomplete' && result.incomplete_details?.reason === 'max_output_tokens') {
+    throw new SummaryOutputLimit();
+  }
   const output = result.output?.filter((item) => item.type === 'message')
     .flatMap((item) => item.content.filter((part) => part.type === 'output_text').map((part) => part.text))
     .join('').trim();
@@ -57,15 +74,21 @@ export async function providerText(options, {instructions, input, maxTokens, sch
   return output;
 }
 
-export async function textResult(path, data, options) {
+export async function textResult(path, data, options, cancellation) {
   const summary = path === '/summary';
+  const partial = summary && data.stage === 'partial';
+  const summaryPrompt = summaryInstructions + ' correctedText는 문맥 해석용 보정이다. 직접 인용은 text만 사용한다. 발언자를 표시할 때는 speaker의 화자 번호를 이름 대신 사용한다. 반복 설명 없이 핵심 내용만 간결하게 정리한다.'
+    + (partial ? ' 이것은 회의 원문의 일부 구간이거나 구간 요약 자료다. 전체 회의에 대한 결론을 내리지 말고 변경된 결정, 날짜·수치·담당자와 원문 참조를 짧고 조밀하게 남긴다.'
+      : ' 원문이 여러 구간 요약으로 제공된 경우 전체 시간 흐름을 종합하고 앞선 제안과 후반에 확정한 결정을 구분한다.');
   const output = await providerText(options, {
-    instructions: summary ? summaryInstructions + ' correctedText는 문맥 해석용 보정이다. 직접 인용은 text만 사용한다. 발언자를 표시할 때 speaker의 화자 번호를 이름 대신 사용한다.' : useSources + summaryOnlyRule + ' 질문에 한국어로 답한다. 기록에서 못 찾은 내용은 찾지 못했다고 표시한다. 일반적인 설명·조언은 새 제안으로 표시한다. 이전 질문 맥락은 지칭을 이해하는 데만 사용한다.',
+    instructions: summary ? summaryPrompt : useSources + summaryOnlyRule + ' 질문에 한국어로 답한다. 기록에서 못 찾은 내용은 찾지 못했다고 표시한다. 일반적인 설명·조언은 새 제안으로 표시한다. 이전 질문 맥락은 지칭을 이해하는 데만 사용한다.',
     input: summary
       ? { kind: data.kind, source: data.context }
       : { question: data.question, source: data.context, history: data.history },
-    maxTokens: summary ? 4_500 : 1_800,
+    maxTokens: summary ? partial ? 1_600 : 4_500 : 1_800,
     schema: summary ? schema : undefined,
+    fullContext: summary,
+    ...(summary && {signal:AbortSignal.any([AbortSignal.timeout(180_000), ...(cancellation ? [cancellation] : [])])}),
   });
   const allowed = new Set(sourceRefs(data.context));
   const verified = (value) => value.replace(citations, (match) => allowed.has(match) ? match : '').trim();

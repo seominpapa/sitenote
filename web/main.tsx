@@ -13,25 +13,31 @@ import { createMeetingArchive, removeMeetingArchive } from './meeting-archive.ts
 import { DesktopUpdate } from './desktop-update.tsx';
 import { noteFiles, type NoteFolder } from './note-files.ts';
 import { Icon, type Jump } from './ui.tsx';
-import { categoryBatchLimit, Detail, RecordList, Search, Settings, StartCards, type LibraryView, Voice } from './views.tsx';
+import { categoryBatchLimit, Detail, RecordList, Search, Settings, StartCards, type LibraryView, type RecordingDraft, Voice } from './views.tsx';
 import { applyCategories, chooseNoteFolder, deleteRecords, exportRecords, loadCategoryUndo, loadFolders, noteFileError, records,
   refreshNoteFiles, sameCategory, saveFolders, saveImportedRecord, undoCategories, watchLibrary, type CategoryUndoEntry } from './store.ts';
 import { prepareVoiceConsent, type ConsentAudio } from './voice-consent.ts';
 import { loadAiVoice, saveAiVoice } from './voice-settings.tsx';
+import { loadTranscriptionPreferences, saveTranscriptionPreference } from './transcription-settings.tsx';
+import type { TranscriptionModel } from '../server/transcription-models.mjs';
 import './style.css';
 
 type Session = ReturnType<typeof createVoiceSession>;
-type Active = { session: Session; audio: ReturnType<typeof createWebAudio>; id: string; mode: Mode; archive?: ReturnType<typeof createMeetingArchive> };
-type Page = { name: 'home' | 'search' | 'settings' } | { name: 'detail'; id: string; part?: string; offerFollowup?: boolean; consentAudio?: ConsentAudio; typedFollowup?: boolean };
+type Active = { session: Session; audio: ReturnType<typeof createWebAudio>; id: string; mode: Mode;
+  transcriptionModel: TranscriptionModel; archive?: ReturnType<typeof createMeetingArchive> };
+type FollowupRequest = { id: string; model: TranscriptionModel; audio?: ConsentAudio };
+type Page = { name: 'home' | 'search' | 'settings' } | { name: 'detail'; id: string; part?: string;
+  invitation?: Omit<FollowupRequest, 'id'>; typedFollowup?: 'editing' | 'done' };
 type RecordInfo = { title: string; project?: string; keepAudio?: boolean };
+const emptyDraft: RecordingDraft = {title:'',project:'',keepAudio:false};
 const idle: Snapshot = { phase: 'idle', paused: false, transcriptionPaused: false, micMuted: false, capturing: false,
   playback: false, liveReady: false, sonioxReady: false, partials: [], references: [], saving: false };
 const inactive = () => idle;
 const noSubscribe = () => () => {};
-const voiceProviders = { personal: ['soniox'], meeting: ['soniox'], followup: ['live', 'soniox'] } as const;
-
-function missingVoiceKeys(mode: Mode, providers: Health['providers']) {
-  return voiceProviders[mode].filter(key => !providers[key]).map(key => key === 'live' ? 'OpenAI' : 'Soniox').join(' 및 ');
+function missingVoiceKeys(mode: Mode, providers: Health['providers'], model: TranscriptionModel) {
+  const required: readonly ('live'|'soniox')[] = model === 'gpt-live-transcribe' ? ['live']
+    : mode === 'followup' ? ['live','soniox'] : ['soniox'];
+  return required.filter(key => !providers[key]).map(key => key === 'live' ? 'OpenAI' : 'Soniox').join(' 및 ');
 }
 
 function answerSources(records: readonly RecordData[], record: RecordData) {
@@ -62,6 +68,8 @@ function App() {
   const [categoryUndo, setCategoryUndo] = useState<CategoryUndoEntry[]>([]);
   const [libraryView, setLibraryView] = useState<LibraryView>('date');
   const [aiVoice, setAiVoice] = useState(loadAiVoice);
+  const [transcriptionPreferences, setTranscriptionPreferences] = useState(loadTranscriptionPreferences);
+  const [drafts, setDrafts] = useState({personal:emptyDraft,meeting:emptyDraft});
   const [editorVersion, setEditorVersion] = useState(0);
   const [noteFolder, setNoteFolder] = useState<NoteFolder>();
   const [documentImportError, setDocumentImportError] = useState('');
@@ -73,10 +81,13 @@ function App() {
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
   const summaries = useRef(new Map<string, symbol>());
+  const [summaryStatus, setSummaryStatus] = useState<Record<string,{ working?: boolean; issue?: string }>>({});
   const [active, setActive] = useState<Active>();
-  const [queuedFollowup, setQueuedFollowup] = useState<{ id: string; audio?: ConsentAudio }>();
+  const [queuedFollowup, setQueuedFollowup] = useState<FollowupRequest>();
   const snapshot = useSyncExternalStore(active?.session.subscribe ?? noSubscribe, active?.session.getSnapshot ?? inactive);
-  const consentAudio = page.name === 'detail' ? page.consentAudio : undefined;
+  const startedMeeting = active?.mode === 'meeting' && snapshot.capturing;
+  const invitation = page.name === 'detail' ? page.invitation : undefined;
+  const consentAudio = invitation?.audio;
 
   useEffect(() => {
     if (!consentAudio) return;
@@ -86,6 +97,10 @@ function App() {
       consentAudio.dispose();
     };
   }, [consentAudio]);
+
+  useEffect(() => {
+    if (startedMeeting) setDrafts(previous => ({...previous,meeting:emptyDraft}));
+  }, [startedMeeting]);
 
   function publish(record: RecordData) {
     publishMany([record]);
@@ -189,10 +204,10 @@ function App() {
   }, [active, loading]);
 
   useEffect(() => {
-    const fromLocation = () => { if (!active && !pending.current) setPage(sourcePage()); };
+    const fromLocation = () => { if (!active && !pending.current) changePage(sourcePage()); };
     window.addEventListener('hashchange', fromLocation);
     return () => window.removeEventListener('hashchange', fromLocation);
-  }, [active]);
+  }, [active, page, connected]);
 
   useEffect(() => {
     if (!active) return;
@@ -233,35 +248,52 @@ function App() {
     });
   }
 
+  function changePage(next: Page) {
+    if (page.name === 'detail') {
+      if (next.name === 'detail' && next.id === page.id) {
+        setPage({...page,part:next.part});
+        return;
+      }
+      if (page.invitation || page.typedFollowup === 'editing') {
+        setQueuedFollowup(undefined);
+        void saveSummary(page.id);
+      }
+    }
+    setPage(next);
+  }
+
   function navigate(next: Page) {
     if (!active && !pending.current) {
       setNotice('');
       const hash = next.name === 'detail' && next.part ? `#record:${encodeURIComponent(next.id)}#${encodeURIComponent(next.part)}` : '';
       if (hash !== location.hash) history.pushState(null, '', location.pathname + location.search + hash);
-      setPage(next);
+      changePage(next);
     }
   }
 
   const open: Jump = (id, part) => navigate({ name: 'detail', id, part });
 
-  function start(mode: Mode, info?: RecordInfo, recordId?: string, prepared?: ConsentAudio) {
+  function start(mode: Mode, info?: RecordInfo, followup?: FollowupRequest) {
     if (active || pending.current || loading) return;
     if (mode !== 'followup' && !info?.title.trim()) {
       setNotice(`${mode === 'meeting' ? '회의' : '개인 대화'} 제목을 입력하세요.`);
       return;
     }
-    const missingKeys = connected && missingVoiceKeys(mode, connected.providers);
+    const transcriptionModel = mode === 'followup' ? followup?.model ?? transcriptionPreferences.meeting : transcriptionPreferences[mode];
+    const missingKeys = connected && missingVoiceKeys(mode, connected.providers, transcriptionModel);
     if (!connected || missingKeys) {
-      setPage({ name: 'settings' });
+      changePage({ name: 'settings' });
       setNotice(missingKeys ? `아래에 ${missingKeys} API 키를 입력하고 저장하세요.` : '서버 연결 상태를 확인하세요.');
       return;
     }
-    const audio = prepared?.take() ?? createWebAudio({bargeIn:mode !== 'followup', recoverTail:mode === 'followup'});
+    const audio = followup?.audio?.take() ?? createWebAudio({bargeIn:mode !== 'followup', recoverTail:mode === 'followup'});
+    const recordId = followup?.id;
+    const fromInvitation = mode === 'followup' && page.name === 'detail' && !!page.invitation;
     const unlocked = audio.unlock();
     void run(async () => {
       let archive: Active['archive'];
       try {
-        if (mode === 'followup' && page.name === 'detail' && page.offerFollowup) setPage({ name: 'detail', id: page.id });
+        if (fromInvitation && page.name === 'detail') setPage({ name: 'detail', id: page.id });
         await unlocked;
         const existing = recordId ? await records.load(recordId) : undefined;
         if (mode === 'followup' && (!existing || existing.kind !== 'meeting' || !existing.turns.length)) {
@@ -274,7 +306,7 @@ function App() {
         if (mode === 'meeting' && info?.keepAudio) archive = createMeetingArchive(record.id);
         const latest = () => current.current.find(item => item.id === record.id) ?? record;
         const session = createVoiceSession({
-          baseUrl: location.origin, token: '', mode, audio, voice: aiVoice,
+          baseUrl: location.origin, token: '', mode, audio, voice: aiVoice, transcriptionModel,
           archiveMeetingFrame: archive?.appendFrame,
           connect: url => new WebSocket(url) as unknown as ReturnType<NonNullable<Parameters<typeof createVoiceSession>[0]['connect']>>,
           timeMs: () => Math.max(0, Date.now() - Date.parse(record.createdAt)),
@@ -302,19 +334,21 @@ function App() {
           },
         });
         setNotice('');
-        setActive({ session, audio, id: record.id, mode, archive });
+        setActive({ session, audio, id: record.id, mode, transcriptionModel, archive });
         session.start();
+        if (mode === 'personal') setDrafts(previous => ({...previous,personal:emptyDraft}));
       } catch (error) {
         await archive?.discard().catch(() => {});
         await audio.dispose();
+        if (fromInvitation && recordId) void saveSummary(recordId);
         throw error;
       }
     });
   }
 
-  function acceptFollowup(id: string, audio?: ConsentAudio) {
-    if (pending.current) setQueuedFollowup({ id, audio });
-    else start('followup', undefined, id, audio);
+  function acceptFollowup(request: FollowupRequest) {
+    if (pending.current) setQueuedFollowup(request);
+    else start('followup', undefined, request);
   }
 
   async function saveTypedFollowup(id: string, pair: TypedPair) {
@@ -332,8 +366,9 @@ function App() {
   useEffect(() => {
     if (busy || !queuedFollowup) return;
     setQueuedFollowup(undefined);
-    if (!document.hidden && page.name === 'detail' && page.id === queuedFollowup.id && page.offerFollowup) {
-      start('followup', undefined, queuedFollowup.id, queuedFollowup.audio);
+    if (page.name === 'detail' && page.id === queuedFollowup.id && page.invitation) {
+      if (document.hidden) settleFollowup();
+      else start('followup', undefined, queuedFollowup);
     }
   }, [busy, page, queuedFollowup]);
 
@@ -341,8 +376,7 @@ function App() {
     if (!queuedFollowup) return;
     const cancelPending = () => {
       setQueuedFollowup(undefined);
-      setPage(value => value.name === 'detail' && value.id === queuedFollowup.id
-        ? { name: 'detail', id: value.id, part: value.part } : value);
+      if (page.name === 'detail' && page.id === queuedFollowup.id && page.invitation) settleFollowup();
     };
     const hide = () => { if (document.hidden) cancelPending(); };
     document.addEventListener('visibilitychange', hide);
@@ -351,25 +385,47 @@ function App() {
       document.removeEventListener('visibilitychange', hide);
       window.removeEventListener('pagehide', cancelPending);
     };
-  }, [queuedFollowup]);
+  }, [queuedFollowup, page, connected]);
 
-  async function saveSummary(record: RecordData) {
-    if (!record.turns.length) return;
-    if (!connected?.providers.text) { setNotice('원문은 저장되었습니다. 요약하려면 OpenAI 연결이 필요합니다.'); return; }
+  function settleFollowup(keepTypedPanel = false) {
+    if (page.name !== 'detail') return;
+    setQueuedFollowup(undefined);
+    setPage({name:'detail',id:page.id,part:page.part,...(keepTypedPanel && {typedFollowup:'done' as const})});
+    if (page.invitation || page.typedFollowup === 'editing') void saveSummary(page.id);
+  }
+
+  async function saveSummary(id: string) {
+    if (summaries.current.has(id)) return;
+    if (!connected?.providers.text) {
+      setSummaryStatus(previous => ({...previous,[id]:{issue:'원문은 저장되었습니다. 요약하려면 OpenAI 연결이 필요합니다.'}}));
+      return;
+    }
     const request = Symbol();
-    summaries.current.set(record.id, request);
+    summaries.current.set(id, request);
+    setSummaryStatus(previous => ({...previous,[id]:{working:true}}));
+    let issue = '';
     try {
-      const base = await records.load(record.id);
-      if (!base?.turns.length || summaries.current.get(record.id) !== request) return;
+      const base = await records.load(id);
+      if (!base?.turns.length || summaries.current.get(id) !== request) return;
       const result = await summarize(base.kind, analysisContext(base), '');
-      if (summaries.current.get(record.id) !== request) return;
+      if (summaries.current.get(id) !== request) return;
       const saved = await records.saveSummary(base, result.markdown, result.questions);
-      if (saved && summaries.current.get(record.id) === request) publish(saved);
+      if (summaries.current.get(id) !== request) return;
+      if (saved) {
+        const latest = current.current.find(record => record.id === id);
+        if (!latest || latest.updatedAt <= saved.updatedAt) publish(saved);
+      }
+      else issue = '요약하는 동안 기록이 바뀌었습니다. 최신 원문으로 다시 요약해 주세요.';
     } catch (error) {
-      if (summaries.current.get(record.id) !== request) return;
-      setNotice('요약을 완료하지 못했습니다. 원문과 이미 저장한 요약은 그대로 있습니다. ' + (error instanceof Error ? error.message : ''));
+      issue = '요약을 완료하지 못했습니다. 원문과 이미 저장한 요약은 그대로 있습니다. ' + (error instanceof Error ? error.message : '');
     } finally {
-      if (summaries.current.get(record.id) === request) summaries.current.delete(record.id);
+      if (summaries.current.get(id) === request) {
+        summaries.current.delete(id);
+        setSummaryStatus(previous => {
+          const {[id]:_finished,...rest} = previous;
+          return issue ? {...rest,[id]:{issue}} : rest;
+        });
+      }
     }
   }
 
@@ -390,8 +446,9 @@ function App() {
   function finish() {
     if (!active || pending.current) return;
     // Unlock playback on the click; consent sends no microphone audio before the invitation finishes.
-    const prepared = active.mode === 'meeting' && connected && !missingVoiceKeys('followup', connected.providers)
-      ? prepareVoiceConsent() : undefined;
+    const model = active.transcriptionModel;
+    const prepared = active.mode === 'meeting' && connected && !missingVoiceKeys('followup', connected.providers, model)
+      ? prepareVoiceConsent(model) : undefined;
     void run(async () => {
       let offered = false;
       try {
@@ -410,10 +467,9 @@ function App() {
         }
         offered = active.mode === 'meeting' && !!record?.turns.some(turn => turn.role !== 'ai');
         setActive(undefined);
-        setPage({ name: 'detail', id: active.id, offerFollowup: offered, consentAudio: offered ? prepared : undefined });
+        setPage({ name: 'detail', id: active.id, ...(offered && {invitation:{model,audio:prepared}}) });
         setNotice([result.flushed ? '' : '연결이 끝나기 전에 받은 원문만 저장했습니다.', audioIssue].filter(Boolean).join(' '));
-        if (record && offered) void saveSummary(record);
-        else if (record) await saveSummary(record);
+        if (record?.turns.length && !offered) void saveSummary(record.id);
       } finally {
         if (!offered) prepared?.dispose();
       }
@@ -433,6 +489,7 @@ function App() {
       if (!window.confirm(prompt + (selected.some(item => item.originalFilename) ? ' 가져온 원본 파일은 보관됩니다.' : ''))) return;
       const keys = new Set(selected.map(item => item.id));
       for (const id of keys) summaries.current.delete(id);
+      setSummaryStatus(previous => Object.fromEntries(Object.entries(previous).filter(([id]) => !keys.has(id))));
       try { await deleteRecords([...keys]); }
       catch { throw Error('기록을 삭제하지 못했습니다. 선택한 기록은 그대로 남아 있습니다.'); }
       current.current = current.current.filter(item => !keys.has(item.id));
@@ -547,7 +604,8 @@ function App() {
   const evidence = useMemo(() => record && active
     ? resolveOriginalSources(list, record, record.turns.findLast(turn => turn.role === 'ai')?.sourceRefs ?? [])
     : record ? answerSources(list, record) : [], [list, record, active]);
-  const followupKeys = connected && missingVoiceKeys('followup', connected.providers);
+  const followupModel = invitation?.model ?? transcriptionPreferences.meeting;
+  const followupKeys = connected && missingVoiceKeys('followup', connected.providers, followupModel);
   const followupIssue = !connected ? '로컬 서버에 연결해야 보충 질문을 시작할 수 있습니다.'
     : followupKeys ? `보충 질문을 하려면 설정에 ${followupKeys} API 키가 필요합니다.` : undefined;
   const showLibraryNotice = !active && page.name === 'home' && libraryView === 'category';
@@ -584,11 +642,18 @@ function App() {
           <p className="muted">원문과 요약은 Markdown으로, 가져온 원본 문서는 별도 폴더에 보관합니다. 위치를 바꾸면 기존 노트와 원본을 복사합니다.</p>
           <button type="button" className="button quiet" disabled={busy || loading} onClick={selectStorageFolder}>저장 폴더 변경</button>
         </section>}
-        {active && record ? <Voice session={active.session} mode={active.mode} record={record} status={snapshot}
+        {active && record ? <Voice session={active.session} mode={active.mode} record={record} status={snapshot} transcriptionModel={active.transcriptionModel}
           evidence={snapshot.phase === 'processing' ? [] : evidence} finish={finish} busy={busy} aiAvailable={!!connected?.providers.live} readMeter={active.audio.readMeter}
           withAudio={action => void run(async () => { await active.audio.unlock(); await action(); })} />
           : page.name === 'search' ? <Search records={list} online={!!connected?.providers.text} ask={lookupAnswer} open={open} />
           : page.name === 'settings' ? <Settings health={connected} checked={checked} busy={busy} refresh={() => void refresh()} save={saveProviderKeys}
+            transcriptionPreferences={transcriptionPreferences} changeTranscription={(mode,model) => {
+              try {
+                saveTranscriptionPreference(mode,model);
+                setTranscriptionPreferences(previous => ({...previous,[mode]:model}));
+                setNotice('');
+              } catch { setNotice('전사 모델 설정을 저장하지 못했습니다.'); }
+            }}
             voice={aiVoice} changeVoice={voice => {
               try { saveAiVoice(voice); setAiVoice(voice); setNotice(''); }
               catch { setNotice('AI 목소리 설정을 저장하지 못했습니다.'); }
@@ -596,26 +661,22 @@ function App() {
           : page.name === 'detail' && record ? <Detail key={`${record.id}:${editorVersion}`} record={record} part={page.part} busy={busy}
             related={evidence}
             correctTranscript={connected?.providers.text && canCorrectTranscript(record) ? () => correctTranscript(record) : undefined}
-            open={open} back={() => navigate({ name: 'home' })} summarize={() => void run(() => saveSummary(record))}
-            followup={() => acceptFollowup(record.id, consentAudio)} offerFollowup={!!page.offerFollowup} consentAudio={consentAudio}
+            open={open} back={() => navigate({ name: 'home' })}
+            summarize={() => void saveSummary(record.id)} summaryStatus={summaryStatus[record.id]}
+            followup={() => acceptFollowup({id:record.id,model:followupModel,audio:consentAudio})}
+            offerFollowup={!!invitation} consentAudio={consentAudio}
             typedFollowup={!!page.typedFollowup} typedAIAvailable={!!connected?.providers.text}
             openTypedFollowup={() => {
               setQueuedFollowup(undefined);
               setNotice('');
-              setPage({name:'detail', id:record.id, part:page.part, typedFollowup:true});
-            }} closeTypedFollowup={() => setPage({name:'detail', id:record.id, part:page.part})}
+              setPage({name:'detail', id:record.id, part:page.part, typedFollowup:'editing'});
+            }} closeTypedFollowup={() => settleFollowup()}
+            completeTypedFollowup={() => settleFollowup(true)}
+            resumeTypedFollowup={() => setPage(value => value.name === 'detail' && value.id === record.id && value.typedFollowup
+              ? {...value,typedFollowup:'editing'} : value)}
             loadTypedFollowup={() => records.load(record.id)} saveTypedFollowup={pair => saveTypedFollowup(record.id, pair)}
-            followupIssue={followupIssue} keySettings={() => {
-              if (!active) {
-                setQueuedFollowup(undefined);
-                setNotice('');
-                setPage({ name: 'settings' });
-              }
-            }}
-            dismissFollowup={() => {
-              setQueuedFollowup(undefined);
-              setPage({ name: 'detail', id: record.id, part: page.part });
-            }}
+            followupIssue={followupIssue} keySettings={() => navigate({ name: 'settings' })}
+            dismissFollowup={() => settleFollowup()}
             save={(edits) => void run(async () => {
               const changed = {
                 ...(edits.title !== undefined && {title:edits.title}),
@@ -634,7 +695,9 @@ function App() {
             remove={() => deleteSelection([record.id])} />
           : <>
             <StartCards startPersonal={(title, project) => start('personal', { title, project })} startMeeting={(title, project, keepAudio) => start('meeting', { title, project, keepAudio })}
-              disabled={loading || busy} />
+              disabled={loading || busy} drafts={drafts} changeDraft={(mode, change) => setDrafts(previous => ({
+                ...previous, [mode]:{...previous[mode], ...change},
+              }))} />
             <RecordList records={list} loading={loading} busy={busy} open={open} remove={id => deleteSelection([id])}
               importDocument={noteFiles() ? importDocument : undefined}
               removeMany={deleteSelection} exportAll={exportLibrary}

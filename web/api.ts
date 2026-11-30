@@ -1,4 +1,4 @@
-import { compactParts, draftContext } from '../src/workflow.ts';
+import { createSummaryWorkflow } from './summary.ts';
 import { isCategoryPath, type RecordData } from '../src/records/core.ts';
 import { TYPED_QUESTION_LIMIT, typedJudgeRequest, typedQuestionRequest, type TypedVerdict } from '../src/typedFollowup.ts';
 import { readVoicePreview } from '../src/voice-preview.ts';
@@ -7,18 +7,18 @@ import type { CorrectionRequest } from '../src/transcript-correction.ts';
 
 export type Health = { ok: true; providers: { live: boolean; soniox: boolean; text: boolean }; speakerMatch?: boolean };
 export type ProviderKeys = { openaiKey?: string; sonioxKey?: string };
-type Summary = { markdown: string; questions: string[] };
 
-async function request<T>(path: string, body?: object): Promise<T> {
+async function request<T>(path: string, body?: object, timeout = 90_000): Promise<T> {
   const response = await fetch(path, {
     method: body ? 'POST' : 'GET',
     credentials: 'same-origin',
     redirect: 'error',
     ...(body && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
-    signal: AbortSignal.timeout(90_000),
+    signal: AbortSignal.timeout(timeout),
   });
   const result = await response.json();
-  if (!response.ok) throw Error(typeof result.error === 'string' ? result.error : '서버 요청에 실패했습니다.');
+  if (!response.ok) throw Object.assign(Error(typeof result.error === 'string' ? result.error : '서버 요청에 실패했습니다.'),
+    {code: typeof result.code === 'string' ? result.code : undefined});
   return result as T;
 }
 
@@ -101,22 +101,7 @@ export async function classifyRecords(records: readonly RecordData[], knownPaths
   return all;
 }
 
-export async function summarize(kind: 'personal' | 'meeting', transcript: string, related: string) {
-  const summarizePart = (context: string) => request<Summary>('/summary', { kind, context });
-  const limit = 30_000;
-  let parts = compactParts([transcript], limit);
-  while (parts.length > 1) {
-    const drafts: string[] = [];
-    for (const context of parts) {
-      const draft = await summarizePart(context);
-      drafts.push(draftContext(draft.markdown, draft.questions, context));
-    }
-    const merged = compactParts(drafts, limit);
-    if (merged.length >= parts.length) throw Error('중간 요약이 너무 깁니다. 원문은 그대로 남아 있습니다.');
-    parts = merged;
-  }
-  return summarizePart([...parts, related].filter(Boolean).join('\n\n').slice(0, 45_000));
-}
+export const summarize = createSummaryWorkflow(body => request('/summary',body,200_000));
 
 export async function requestSpeakerMatch(reference: string, candidates: string[]): Promise<(number|null)[]> {
   const result = await request<{scores:unknown}>('/speaker-match', {reference,candidates});

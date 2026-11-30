@@ -115,7 +115,9 @@ input:not([type=checkbox]), select { min-width: 0; max-width: 100%; min-height: 
 .audio-option-help { display: grid; place-items: center; inline-size: 1.75rem; block-size: 1.75rem; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--link) }
 .audio-option-help span { display: grid; place-items: center; inline-size: 1.05rem; block-size: 1.05rem; border: 1px solid currentColor; border-radius: 50%; font-size: .72rem; font-weight: 600 }
 .audio-option-help:hover { background: var(--blue-tint) }
-.meeting .audio-option-bubble { position: relative; grid-column: 1 / -1; justify-self: end; max-inline-size: 21rem; margin: .3rem 0 .15rem; padding: .55rem .7rem; border: 1px solid var(--blue-line); border-radius: var(--radius); background: var(--blue-tint); color: var(--ink); font-size: .8125rem }
+.meeting .audio-option-bubble, .transcription-model-help .audio-option-bubble { position: relative; grid-column: 1 / -1; justify-self: end; max-inline-size: 21rem; margin: .3rem 0 .15rem; padding: .55rem .7rem; border: 1px solid var(--blue-line); border-radius: var(--radius); background: var(--blue-tint); color: var(--ink); font-size: .8125rem }
+.transcription-model-help { display: grid; justify-items: end; margin-block: .35rem }
+.transcription-model-help .audio-option-bubble { max-inline-size: 34rem }
 .audio-option-bubble::before { content: ''; position: absolute; inset-block-start: -.29rem; inset-inline-end: .56rem; inline-size: .5rem; block-size: .5rem; border-block-start: 1px solid var(--blue-line); border-inline-start: 1px solid var(--blue-line); background: inherit; transform: rotate(45deg) }
 input::placeholder { color: var(--muted-ink); opacity: 1 }
 input[type=checkbox] { accent-color: var(--primary) }

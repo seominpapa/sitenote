@@ -13,9 +13,11 @@ type Props = {
   load(): Promise<RecordData | undefined>;
   save(pair: TypedPair): Promise<void>;
   close(): void;
+  complete(): void;
+  resume(): void;
 };
 
-export function TypedFollowup({ aiAvailable, hasCachedQuestions, busy, load, save, close }: Props) {
+export function TypedFollowup({ aiAvailable, hasCachedQuestions, busy, load, save, close, complete, resume }: Props) {
   const heading = useRef<HTMLHeadingElement>(null);
   const mounted = useRef(false);
   const inFlight = useRef(false);
@@ -54,6 +56,7 @@ export function TypedFollowup({ aiAvailable, hasCachedQuestions, busy, load, sav
       setStage('done');
       setQuestion(undefined);
       setMessage('AI 보충 질문을 마쳤습니다.');
+      complete();
     }
   }
 
@@ -117,6 +120,7 @@ export function TypedFollowup({ aiAvailable, hasCachedQuestions, busy, load, sav
   }
 
   function select(next: 'choose'|'manual') {
+    if (stage === 'done') resume();
     setStage(next);
     setDraft('');
     setManualQuestion('');
