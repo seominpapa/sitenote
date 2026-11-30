@@ -399,6 +399,7 @@ test('followup requests model-generated opening question, skip, and handles erro
 test('text handling limits invalid input, preserves structured summaries, strips invented citations and never stores payloads', async (t) => {
   const calls = [];
   const text = async (url, options) => {
+    if (url.endsWith('/input_tokens')) return Response.json({input_tokens:500});
     calls.push({url, ...options, body: JSON.parse(options.body)});
     const output = calls.length === 1 ? JSON.stringify({ markdown: '## 결정\n' + ref + ' [record:fake#fake]', questions: ['담당자는?'] }) : '5월 10일 ' + ref + ' [record:fake#fake]';
     return new Response(JSON.stringify({ status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: output }] }] }));

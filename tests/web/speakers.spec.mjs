@@ -181,7 +181,8 @@ test('regenerated summaries preserve corrected speaker names and separate equal 
   const server = createApp({
     webRoot:process.env.SITENOTE_WEB_TEST_ROOT || fileURLToPath(new URL('../../dist/web', import.meta.url)),
     accessToken:'local-mock-summary-regeneration-token-only',openaiKey:'test-purpose-only',
-    async transport(_url,request) {
+    async transport(url,request) {
+      if (new URL(url).pathname.endsWith('/input_tokens')) return Response.json({input_tokens:500});
       const input = JSON.parse(JSON.parse(request.body).input);
       const spoken = new Map([...input.source.matchAll(/^(\[record:[^\]\n]+\])\n(\{[^\n]+\})/gm)]
         .map(([,anchor,encoded]) => [anchor,JSON.parse(encoded).speaker]));

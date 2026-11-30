@@ -103,7 +103,8 @@ test('voice references are the matched historical originals, readable during rec
     },
     webRoot:process.env.SITENOTE_WEB_TEST_ROOT || fileURLToPath(new URL('../../dist/web', import.meta.url)),
     accessToken:'fixture-access-token-not-a-real-key', openaiKey:'fixture-openai', sonioxKey:'fixture-soniox',
-    async transport(_url, request) {
+    async transport(url, request) {
+      if (new URL(url).pathname.endsWith('/input_tokens')) return Response.json({input_tokens:500});
       const payload = JSON.parse(request.body);
       const data = JSON.parse(payload.input);
       if (data.question === latestQuestion) {

@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
-import { searchRecords, speakerGroups, speakerLabel, summarySourceAnchor, summarySourceEvidence, timeLabel, type Evidence, type RecordData, type Turn } from '../src/records/core.ts';
+import { isOriginalTurn, searchRecords, speakerGroups, speakerLabel, summarySourceAnchor, summarySourceEvidence, timeLabel, turnEvidence, type Evidence, type RecordData, type Turn } from '../src/records/core.ts';
 import { summaryWithSpeakerNames } from '../src/records/summary-speakers.ts';
 import { date, Icon, type Jump } from './ui.tsx';
 import { OriginalFile, pastSources, SavedSources, SourceLink, VoiceSources } from './source-panels.tsx';
@@ -524,13 +524,26 @@ function answerLines(markdown: string, sources: ReadonlyMap<string, Evidence>, o
   }));
 }
 
-function summaryLines(markdown: string) {
-  // Provenance comes from the saved answer references, never from the summary model's prose.
+const summaryMarker = /(\[record:[^\]\r\n]+\])(?:\([^\r\n)]*\))?/gi;
+
+function renderSummaryCitations(text: string, sources: ReadonlyMap<string,Evidence>, open: Jump) {
+  return citationParts(text.replace(summaryMarker, (_match, ref) => sources.has(ref) ? ref : ''), sources).map((part,index) => {
+    const source = part.reference && sources.get(part.reference);
+    if (!source) return part.text;
+    const label = source.summaryOnly ? '요약에만 있는 내용' : '원문';
+    return <SourceLink key={index} item={source} open={open} className="citation">
+      {label}{source.timeMs !== undefined ? ` · ${timeLabel(source.timeMs)}` : source.title ? ` · ${source.title}` : ''}
+    </SourceLink>;
+  });
+}
+
+function summaryLines(markdown: string, sources: ReadonlyMap<string,Evidence>, open: Jump) {
+  // Only references that resolve to saved original turns or allowed past evidence become links.
   const cleaned = markdown.split('\n').flatMap(line => {
     if (/^\s*(?:(?:#{1,6}|[-*])\s+)?(?:\[\s*(?:\^[^\]\r\n]+|(?:출처\s*)?\d+)\s*\]|출처\s*\d+)\s*[:：]/.test(line)) return [];
     if (/^\s*#{1,6}\s+출처\s*[:：]?\s*$/.test(line)) return [];
     const withoutMarkers = line
-      .replace(/\[record:[^\]\r\n]+\](?:\([^\r\n)]*\))?/gi, '')
+      .replace(summaryMarker, (_match, ref) => sources.has(ref) ? ref : '')
       .replace(/\[\s*(?:\^[^\]\r\n]+|출처\s*[:：]?\s*\d+)\s*\](?:\([^\r\n)]*\))?/g, '')
       .replace(/\(\s*출처\s*[:：]?\s*\d+\s*\)|【\s*(?:출처\s*)?\d+(?:†[^】\r\n]*)?\s*】/g, '')
       .replace(/\[\s*\d+\s*\]/g, (marker, offset: number, text: string) => {
@@ -544,7 +557,7 @@ function summaryLines(markdown: string) {
     const body = withoutMarkers === line.trimEnd() ? withoutMarkers : withoutMarkers.replace(/[ \t]+(?=[,.!?。])/g, '');
     return /^\s*(?:(?:#{1,6}|[-*]|\d+[.)])\s*)?(?:\*{2,4}\s*)?$/.test(body) ? [] : [body];
   }).join('\n');
-  return textLines(cleaned);
+  return textLines(cleaned, text => renderSummaryCitations(text,sources,open));
 }
 
 const consentMessages: Record<ConsentState, string> = {
@@ -675,6 +688,26 @@ function SpeakerNames({record, busy, rename}: {record: RecordData; busy: boolean
 
 type NoteEdits = { title?: string; project?: string; allowInMeetings?: boolean; categoryPath?: string };
 
+function focusOriginal(part: string) {
+  const target = document.getElementById(summarySourceAnchor.test(part) ? 'summary' : part);
+  if (!target) return;
+  target.focus({preventScroll:true});
+  target.scrollIntoView({block:'center'});
+}
+
+function summarySources(record: RecordData, related: Evidence[]) {
+  const sources = new Map(related.map(source => [source.reference,source]));
+  const cited = new Set([record.summary,...(record.questions ?? [])].flatMap(text =>
+    text ? [...text.matchAll(summaryMarker)].map(match => match[1]) : []));
+  for (const turn of record.turns) {
+    if (cited.has(`[record:${record.id}#${turn.id}]`) && isOriginalTurn(turn)) {
+      const source = turnEvidence(record,turn);
+      sources.set(source.reference,source);
+    }
+  }
+  return sources;
+}
+
 export function Detail({ record, related, part, busy, open, back, summarize, summaryStatus, correctTranscript, followup, offerFollowup, followupIssue, consentAudio,
   typedFollowup, typedAIAvailable, openTypedFollowup, closeTypedFollowup, completeTypedFollowup, resumeTypedFollowup, loadTypedFollowup, saveTypedFollowup,
   dismissFollowup, keySettings, save, rename, reassign, speakerMatch, remove }: {
@@ -691,11 +724,7 @@ export function Detail({ record, related, part, busy, open, back, summarize, sum
   const editBaseline = useRef(new Map<string, string | boolean>());
   const audio = useMeetingPlayback(record);
   useEffect(() => {
-    const target = part && document.getElementById(summarySourceAnchor.test(part) ? 'summary' : part);
-    if (target) {
-      target.focus({ preventScroll: true });
-      target.scrollIntoView({ block: 'center' });
-    }
+    if (part) focusOriginal(part);
   }, [part, record.id]);
   const original = record.turns.filter(turn => turn.section !== 'followup');
   const supplemental = record.turns.filter(turn => turn.section === 'followup');
@@ -706,7 +735,12 @@ export function Detail({ record, related, part, busy, open, back, summarize, sum
     return matches.length ? <SavedSources sources={matches} quoted={currentQuotedRefs(turn, matches)} open={open} /> : null;
   };
   const markdown = summaryWithSpeakerNames(record);
-  const summary = markdown ? summaryLines(markdown) : [];
+  const citations = useMemo(() => summarySources(record,related),[record,related]);
+  const openCitation: Jump = (id, target) => {
+    if (id === record.id && target && target === part) focusOriginal(target);
+    else open(id,target);
+  };
+  const summary = markdown ? summaryLines(markdown,citations,openCitation) : [];
   return <section className="page-stack">
     <button className="back" onClick={back} disabled={busy}>← 최근 노트</button>
     <div className="page-heading">
@@ -739,7 +773,8 @@ export function Detail({ record, related, part, busy, open, back, summarize, sum
       {record.summaryNeedsSpeakerRefresh && <p className="notice">발언의 화자가 바뀌었습니다. 새 화자를 반영하려면 ‘요약 다시 만들기’를 누르세요.</p>}
       {part && summarySourceEvidence(record,part) && <p className="notice">요약에만 있는 내용 · 원문에서 확인되지 않았습니다.</p>}
       {summary.length ? summary : <p className="muted">아직 요약이 없습니다.</p>}
-      {!record.summaryNeedsSpeakerRefresh && !!record.questions?.length && <><h3>확인할 사항</h3><ul>{record.questions.map((question, index) => <li key={index}>{question}</li>)}</ul></>}
+      {!record.summaryNeedsSpeakerRefresh && !!record.questions?.length && <><h3>확인할 사항</h3><ul>{record.questions.map((question, index) =>
+        <li key={index}>{renderSummaryCitations(question,citations,openCitation)}</li>)}</ul></>}
     </section>
     <details className="edit-record">
       <summary>기록 설정</summary>

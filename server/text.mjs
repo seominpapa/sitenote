@@ -37,36 +37,85 @@ export function validTextRequest(path, data) {
 export class SummaryContextOverflow extends Error {}
 export class SummaryOutputLimit extends Error {}
 
-export async function providerText(options, {instructions, input, maxTokens, schema, fullContext = false,
-  signal = AbortSignal.timeout(60_000)}) {
-  const response = await options.transport('https://api.openai.com/v1/responses', {
-    method: 'POST',
-    headers: {
-      Authorization: 'Bearer ' + options.openaiKey,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: options.textModel,
-      instructions,
-      input: JSON.stringify(input),
-      store: false,
-      ...(fullContext && {truncation:'disabled'}),
-      max_output_tokens: maxTokens,
-      ...(schema ? { text: { format: schema } } : {}),
-    }),
-    signal,
+const responsesEndpoint = 'https://api.openai.com/v1/responses';
+const contextWindows = new Map([
+  ['gpt-5.4-mini',400_000],
+  ['gpt-5.4-mini-2026-03-17',400_000],
+]);
+const tokenCount = (value) => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+const upstreamContextOverflow = async (response) => response.status === 400
+  && (await response.json().catch(() => null))?.error?.code === 'context_length_exceeded';
+
+function requestBody(options, {instructions, input, schema, fullContext}) {
+  return {
+    model: options.textModel,
+    instructions,
+    input: JSON.stringify(input),
+    ...(fullContext && {truncation:'disabled'}),
+    ...(schema ? { text: { format: schema } } : {}),
+  };
+}
+
+function responseRequest(options, url, body, signal) {
+  return options.transport(url, {
+    method:'POST', signal,
+    headers:{Authorization:'Bearer ' + options.openaiKey, 'Content-Type':'application/json'},
+    body:JSON.stringify(body),
   });
+}
+
+async function countSummaryInput(options, body, signal) {
+  try {
+    const response = await responseRequest(options, responsesEndpoint + '/input_tokens', body,
+      AbortSignal.any([signal,AbortSignal.timeout(8_000)]));
+    if (response.ok) return tokenCount((await response.json()).input_tokens);
+    if (await upstreamContextOverflow(response)) throw new SummaryContextOverflow();
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof SummaryContextOverflow) throw error;
+  }
+  // Generation remains available when the optional count endpoint is unavailable.
+  return undefined;
+}
+
+export async function providerText(options, {instructions, input, maxTokens, schema, fullContext = false,
+  retryTokens, signal = AbortSignal.timeout(60_000)}) {
+  const body = requestBody(options,{instructions,input,schema,fullContext});
+  const contextWindow = fullContext ? contextWindows.get(options.textModel) : undefined;
+  const inputTokens = contextWindow ? await countSummaryInput(options,body,signal) : undefined;
+  let remaining = inputTokens === undefined ? Infinity : contextWindow - inputTokens;
+  if (remaining < maxTokens) throw new SummaryContextOverflow();
+  const generate = (limit) => generateText(options,body,limit,signal,fullContext);
+  const result = await generate(maxTokens);
+  if (!fullContext || !hitOutputLimit(result)) return completedText(result);
+
+  const actualInput = tokenCount(result.usage?.input_tokens);
+  if (contextWindow && actualInput !== undefined) remaining = contextWindow - actualInput;
+  const retryLimit = Math.min(retryTokens,remaining);
+  if (retryLimit <= maxTokens) throw new SummaryContextOverflow();
+  const retry = await generate(retryLimit);
+  if (!hitOutputLimit(retry)) return completedText(retry);
+  const retryInput = tokenCount(retry.usage?.input_tokens);
+  if (contextWindow && retryInput !== undefined) remaining = contextWindow - retryInput;
+  if (remaining <= retryLimit) throw new SummaryContextOverflow();
+  throw new SummaryOutputLimit();
+}
+
+const hitOutputLimit = (result) => result.status === 'incomplete'
+  && result.incomplete_details?.reason === 'max_output_tokens';
+
+async function generateText(options, body, maxTokens, signal, fullContext) {
+  signal.throwIfAborted();
+  const response = await responseRequest(options, responsesEndpoint,
+    {...body, store:false, max_output_tokens:maxTokens}, signal);
   if (!response.ok) {
-    if (fullContext && response.status === 400) {
-      const reason = await response.json().catch(() => null);
-      if (reason?.error?.code === 'context_length_exceeded') throw new SummaryContextOverflow();
-    }
+    if (fullContext && await upstreamContextOverflow(response)) throw new SummaryContextOverflow();
     throw new Error('text provider unavailable');
   }
-  const result = await response.json();
-  if (fullContext && result.status === 'incomplete' && result.incomplete_details?.reason === 'max_output_tokens') {
-    throw new SummaryOutputLimit();
-  }
+  return response.json();
+}
+
+function completedText(result) {
   const output = result.output?.filter((item) => item.type === 'message')
     .flatMap((item) => item.content.filter((part) => part.type === 'output_text').map((part) => part.text))
     .join('').trim();
@@ -78,14 +127,15 @@ export async function textResult(path, data, options, cancellation) {
   const summary = path === '/summary';
   const partial = summary && data.stage === 'partial';
   const summaryPrompt = summaryInstructions + ' correctedText는 문맥 해석용 보정이다. 직접 인용은 text만 사용한다. 발언자를 표시할 때는 speaker의 화자 번호를 이름 대신 사용한다. 반복 설명 없이 핵심 내용만 간결하게 정리한다.'
-    + (partial ? ' 이것은 회의 원문의 일부 구간이거나 구간 요약 자료다. 전체 회의에 대한 결론을 내리지 말고 변경된 결정, 날짜·수치·담당자와 원문 참조를 짧고 조밀하게 남긴다.'
-      : ' 원문이 여러 구간 요약으로 제공된 경우 전체 시간 흐름을 종합하고 앞선 제안과 후반에 확정한 결정을 구분한다.');
+    + (partial ? ' 이것은 회의 원문의 일부 구간이거나 구간 요약 자료다. 전체 회의에 대한 결론을 내리지 않는다. 이 구간의 중요한 최초 결정과 후속 변경을 각각 안건, 시점, 날짜·수치·담당자, 원문 참조와 함께 남긴다. 다른 구간을 보지 않아도 각 결정을 식별할 수 있게 쓴다.'
+      : ' 구간별 요약 자료라면 전체를 시간순으로 검토해 같은 안건의 이전 결정과 후속 결정을 연결한다. 결정이 바뀐 안건은 ‘결정 변경 이력’에 두 줄로 쓴다: 첫 줄에 초기 결정의 일정·수치와 초기 발언의 원문 참조, 둘째 줄에 최종 변경 내용·변경 이유와 변경 발언의 원문 참조. 최신 발언에서 이전 결정을 언급했더라도 초기 결정의 근거를 최신 발언으로 대체하지 않는다. 두 줄의 각 근거가 해당 시점의 원문인지 확인한다.');
   const output = await providerText(options, {
     instructions: summary ? summaryPrompt : useSources + summaryOnlyRule + ' 질문에 한국어로 답한다. 기록에서 못 찾은 내용은 찾지 못했다고 표시한다. 일반적인 설명·조언은 새 제안으로 표시한다. 이전 질문 맥락은 지칭을 이해하는 데만 사용한다.',
     input: summary
       ? { kind: data.kind, source: data.context }
       : { question: data.question, source: data.context, history: data.history },
-    maxTokens: summary ? partial ? 1_600 : 4_500 : 1_800,
+    maxTokens: summary ? partial ? 2_500 : 6_000 : 1_800,
+    ...(summary && {retryTokens:partial ? 5_000 : 12_000}),
     schema: summary ? schema : undefined,
     fullContext: summary,
     ...(summary && {signal:AbortSignal.any([AbortSignal.timeout(180_000), ...(cancellation ? [cancellation] : [])])}),

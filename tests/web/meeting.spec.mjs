@@ -116,7 +116,8 @@ test('answers only finalized meeting questions, then advances followup after a c
     webRoot: process.env.SITENOTE_WEB_TEST_ROOT || fileURLToPath(new URL('../../dist/web', import.meta.url)),
     accessToken: 'test-only-not-a-real-access-token',
     openaiKey: 'test-only', sonioxKey: 'test-only',
-    async transport(_url, request) {
+    async transport(url, request) {
+      if (new URL(url).pathname.endsWith('/input_tokens')) return Response.json({input_tokens:500});
       const payload = JSON.parse(request.body);
       const input = JSON.parse(payload.input);
       if (payload.text?.format?.name === 'followup_verdict') {
@@ -494,7 +495,8 @@ test('spoken 아니오 dismisses the invitation and summarizes only the meeting'
     webRoot:process.env.SITENOTE_WEB_TEST_ROOT || fileURLToPath(new URL('../../dist/web', import.meta.url)),
     accessToken:'fixture-access-token-not-a-real-key', sonioxKey:'fixture-soniox', openaiKey:'fixture-ai',
     planQuestion: ordinaryQuestionPlan,
-    async transport(_url, request) {
+    async transport(url, request) {
+      if (new URL(url).pathname.endsWith('/input_tokens')) return Response.json({input_tokens:500});
       summarySources.push(JSON.parse(JSON.parse(request.body).input).source);
       return Response.json({status:'completed',output:[{type:'message',content:[
         {type:'output_text',text:JSON.stringify({markdown:'# 거절 후 회의 요약',questions:[]})},

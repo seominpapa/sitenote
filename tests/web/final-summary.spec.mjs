@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { createApp } from '../../server/app.mjs';
@@ -13,19 +14,25 @@ const finishButton = page => page.getByRole('button', {name:'녹음 종료',exac
 const followupInvitation = page => page.getByRole('region', {name:'AI 보충 질문을 시작할까요?'});
 const typedPanel = page => page.getByRole('region', {name:'글로 보충하기'});
 
-async function withMeetingApp(page, check) {
+const completion = markdown => Response.json({status:'completed',output:[{type:'message',content:[
+  {type:'output_text',text:JSON.stringify({markdown,questions:[]})},
+]}]});
+
+async function withMeetingApp(page, check, transport) {
   const summaries = [];
   const starts = [];
   const server = createApp({
-    accessToken:'test-final-summary-local-app-token', openaiKey:'test-openai', sonioxKey:'test-soniox',
+    accessToken:randomBytes(32).toString('hex'), openaiKey:'test-openai', sonioxKey:'test-soniox',
     webRoot:process.env.SITENOTE_WEB_TEST_ROOT || fileURLToPath(new URL('../../dist/web',import.meta.url)),
-    async transport(_url, request) {
-      const {input, text} = JSON.parse(request.body);
+    async transport(url, request) {
+      const payload = JSON.parse(request.body);
+      if (new URL(url).pathname.endsWith('/input_tokens')) {
+        return transport?.(url,payload) ?? Response.json({input_tokens:40});
+      }
+      const {input, text} = payload;
       expect(text?.format?.name).toBe('record_summary');
       summaries.push(JSON.parse(input));
-      return Response.json({status:'completed', output:[{type:'message',content:[
-        {type:'output_text',text:JSON.stringify({markdown:'# ' + heading,questions:[]})},
-      ]}]});
+      return transport?.(url,payload) ?? completion('# ' + heading);
     },
   });
   try {
@@ -205,6 +212,22 @@ test('leaving a typed follow-up for settings summarizes the saved question and a
   });
 });
 
+async function storeSavedMeeting(page, record) {
+  await page.evaluate(({id,transcript}) => new Promise((resolve,reject) => {
+    const open = indexedDB.open('sitenote',1);
+    open.onupgradeneeded = () => open.result.createObjectStore('markdown',{keyPath:'id'});
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction('markdown','readwrite');
+      tx.objectStore('markdown').put({id,'transcript.md':transcript});
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(tx.error); };
+    };
+  }), {id:record.id,transcript:transcriptMarkdown(record)});
+  await page.reload();
+}
+
 test('resummarizes a prior long meeting from saved beginning, end and follow-up in one request without recording', async ({page}) => {
   await withMeetingApp(page, async ({summaries,starts}) => {
     const record = createRecord({id:'previous-long-meeting',kind:'meeting',title:'기존 장비 점검 회의',now:'2026-11-29T01:00:00.000Z'});
@@ -215,20 +238,7 @@ test('resummarizes a prior long meeting from saved beginning, end and follow-up 
         : `진행 안건 ${index}: 장비 점검 결과와 다음 작업 시 확인할 사항을 논의했습니다. 점검표도 공유합니다.`,
     }));
     turns.push({id:'stored-supplement',section:'followup',role:'speaker',timeMs:288_000,text:supplemental});
-    const transcript = transcriptMarkdown({...record,turns});
-    await page.evaluate(({id,transcript}) => new Promise((resolve,reject) => {
-      const open = indexedDB.open('sitenote',1);
-      open.onupgradeneeded = () => open.result.createObjectStore('markdown',{keyPath:'id'});
-      open.onerror = () => reject(open.error);
-      open.onsuccess = () => {
-        const db = open.result;
-        const tx = db.transaction('markdown','readwrite');
-        tx.objectStore('markdown').put({id,'transcript.md':transcript});
-        tx.oncomplete = () => { db.close(); resolve(); };
-        tx.onabort = () => { db.close(); reject(tx.error); };
-      };
-    }), {id:record.id,transcript});
-    await page.reload();
+    await storeSavedMeeting(page,{...record,turns});
     const note = page.getByTestId('record-item').filter({hasText:record.title});
     await note.click();
     await page.getByRole('button',{name:'요약 만들기',exact:true}).click();
@@ -240,5 +250,77 @@ test('resummarizes a prior long meeting from saved beginning, end and follow-up 
     await page.reload();
     await note.click();
     await expect(page.getByRole('heading',{name:heading,exact:true})).toBeVisible();
+  });
+});
+
+test('splits a long meeting, preserves the earlier decision and the later change, and opens both originals', async ({page}) => {
+  const record = createRecord({id:'schedule-change',kind:'meeting',title:'자재 납품과 공정 조정 회의',now:'2026-11-29T01:00:00.000Z'});
+  const first = '철근 12톤을 금요일 오전 9시에 받기로 결정했습니다. 이민수 담당이 배차를 확인합니다.';
+  const last = '진입로 정비로 철근 12톤은 월요일 오전 10시로 변경 확정합니다. 이민수 담당이 목요일까지 운송사에 알립니다.';
+  const firstSummary = '초반 결정: 철근 12톤 금요일 오전 9시 납품';
+  const lastSummary = '최종 변경: 월요일 오전 10시 납품. 이민수 담당이 목요일까지 운송사에 알림';
+  const lastIndex = 599;
+  const firstRef = `[record:${record.id}#turn-0]`;
+  const lastRef = `[record:${record.id}#turn-${lastIndex}]`;
+  const marker = /^\[record:schedule-change#turn-\d+\]$/gm;
+  const turns = Array.from({length:lastIndex + 1},(_,index) => ({id:`turn-${index}`,section:'meeting',role:'speaker',
+    speakerId:`meeting:stored:${index % 3 + 1}`,timeMs:index * 18_000,
+    text:index === 0 ? first : index === lastIndex ? last
+      : `안건 ${index}: ${['자재 반입 통로를 확인하고 안전표지 설치 상태를 공유했습니다.',
+        '현장 출입차량 대기 장소를 조정하고 배차표를 점검했습니다.',
+        '창고 재고표와 운송 기사 연락망이 최신인지 확인했습니다.'][index % 3]}`,
+  }));
+  const chunks = [];
+  let fullTokenCounts = 0;
+  let fullGenerations = 0;
+  let merged;
+  await withMeetingApp(page,async ({starts}) => {
+    await storeSavedMeeting(page,{...record,turns});
+    await page.getByTestId('record-item').filter({hasText:record.title}).click();
+    await page.getByRole('button',{name:'요약 만들기',exact:true}).click();
+    const summary = page.locator('#summary');
+    await expect(summary).toContainText(firstSummary);
+    await expect(summary).toContainText(lastSummary);
+    await expect(summary).not.toContainText('[record:');
+    expect(fullTokenCounts).toBe(1);
+    expect(fullGenerations).toBe(0);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.flatMap(value => value.match(marker) ?? [])).toEqual(turns.map(turn => `[record:${record.id}#${turn.id}]`));
+    expect(chunks.findIndex(value => value.includes(first))).toBeLessThan(chunks.findIndex(value => value.includes(last)));
+    expect(merged).toContain(firstRef);
+    expect(merged).toContain(lastRef);
+    expect(merged.indexOf(firstSummary)).toBeLessThan(merged.indexOf(lastSummary));
+    expect(starts).toEqual([]);
+
+    const citeFirst = summary.getByRole('link',{name:/원문 · 00:00:00/});
+    const citeLast = summary.getByRole('link',{name:/원문 · 02:59:42/});
+    await expect(citeFirst).toHaveAttribute('href',`#record:${record.id}#turn-0`);
+    await expect(citeLast).toHaveAttribute('href',`#record:${record.id}#turn-${lastIndex}`);
+    await expect(summary.getByRole('link')).toHaveCount(2);
+    await citeFirst.click();
+    await expect(page.getByTestId('transcript-turn').filter({hasText:first})).toBeFocused();
+    await citeLast.click();
+    await expect(page.getByTestId('transcript-turn').filter({hasText:last})).toBeFocused();
+    await page.reload();
+    await expect(summary).toContainText(lastSummary);
+    await expect(citeLast).toHaveAttribute('href',`#record:${record.id}#turn-${lastIndex}`);
+  },(url,payload) => {
+    const {source} = JSON.parse(payload.input);
+    const oversized = (source.match(marker)?.length ?? 0) > 320;
+    if (new URL(url).pathname.endsWith('/input_tokens')) {
+      if (oversized) fullTokenCounts++;
+      return Response.json({input_tokens:oversized ? 399_990 : 500});
+    }
+    if (oversized) {
+      fullGenerations++;
+      return Response.json({error:{code:'context_length_exceeded'}},{status:400});
+    }
+    if (source.includes(firstSummary) && source.includes(lastSummary)) {
+      merged = source;
+      return completion(`# 변경 결정\n- ${firstSummary} ${firstRef}\n- ${lastSummary} ${lastRef}\n가짜 인용 [record:${record.id}#nonexistent]`);
+    }
+    chunks.push(source);
+    const decisions = [source.includes(first) && `${firstSummary} ${firstRef}`, source.includes(last) && `${lastSummary} ${lastRef}`];
+    return completion(decisions.filter(Boolean).join('\n') || '관련 변경 결정 없음');
   });
 });
